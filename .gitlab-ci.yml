@@ -1,0 +1,41 @@
+workflow:
+  rules:
+    - if: $CI_COMMIT_TAG
+
+stages: [build, test, release]
+
+# Publishing to the CI/CD Catalog requires a project description and a README.
+check-description:
+  stage: test
+  image: busybox
+  script:
+    - echo "Ensure that a project description exists"
+    - |
+      if [ -z "$CI_PROJECT_DESCRIPTION" ]; then
+        echo "Description not set. Please set a project description"
+        exit 1
+      fi
+    - echo "Description set"
+
+check-readme:
+  stage: test
+  image: busybox
+  script: ls README.md || (echo "Please add a README.md file" && exit 1)
+
+# The template embeds the files in open-code-review/assets/ (see
+# open-code-review/scripts/sync-assets.py). Fails when the embedded copy is
+# stale or an asset is broken.
+check-assets:
+  stage: test
+  image: python:3.11-alpine
+  script: python3 open-code-review/scripts/sync-assets.py --check
+
+create-release:
+  stage: release
+  image: registry.gitlab.com/gitlab-org/release-cli:latest
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^\d+/
+  script: echo "Creating release $CI_COMMIT_TAG"
+  release:
+    tag_name: $CI_COMMIT_TAG
+    description: "Release $CI_COMMIT_TAG of components repository $CI_PROJECT_PATH"
