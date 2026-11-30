@@ -1,0 +1,25 @@
+{
+  "//": [
+    "Entries are evaluated in declaration order and the first matching entry wins; later entries are never considered. Keep the **/* catch-all last and add new path-specific rules above it.",
+    "Each rule value is a path to a Markdown file under rules/, resolved relative to this file's directory; OCR inlines the file content when the rule file is loaded.",
+    "Comment labels in every rule file mirror the review-mr skill's SKILL.md, and rules/kotlin.md mirrors the skill's kotlin-checklist.md; keep them in sync when either changes. OCR comments additionally show the finding's `(severity, category)` in the first line so both are visible on the MR; the human-review skill has no such metadata.",
+    "Unrecognized keys such as this one are ignored by OCR; it exists because JSON has no comments."
+  ],
+  "rules": [
+    {
+      "path": "**/{*.gradle.kts,libs.versions.toml}",
+      "rule": "rules/gradle.md",
+      "merge_system_rule": false
+    },
+    {
+      "path": "**/*.{kt,kts}",
+      "rule": "rules/kotlin.md",
+      "merge_system_rule": true
+    },
+    {
+      "path": "**/*",
+      "rule": "rules/common.md",
+      "merge_system_rule": true
+    }
+  ]
+}

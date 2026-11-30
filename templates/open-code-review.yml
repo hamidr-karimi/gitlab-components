@@ -1,0 +1,2290 @@
+# open-code-review
+#
+# Reviews a merge request with OpenCodeReview (OCR) and posts the findings as
+# discussions on the MR diff. The CI/CD variables it reads, its inputs and its
+# outputs are documented in README.md.
+#
+# A component is only its template file, so post_review.py and the Tapsell
+# review rules (open-code-review/assets/) are embedded at the bottom of this
+# file and written to $OCR_COMPONENT_DIR by the job before it runs.
+#
+# Fork MR support: the diff target is CI_COMMIT_SHA, which resolves the source
+# commit of forked MRs as well. Some GitLab versions also need Project Settings
+# -> CI/CD -> General pipelines -> "Run pipelines in the parent project for
+# merge requests from forked projects".
+
+spec:
+  inputs:
+    job_name:
+      default: review
+      description: 'Name of the review job.'
+    stage:
+      default: review
+      description: 'Pipeline stage of the review job. The stage must exist in the pipeline.'
+    job_image:
+      default: node:20
+      description: 'Image the review job runs in. It needs bash, git, Node.js with npm (installs OpenCodeReview) and Python 3 (runs post_review.py).'
+    rules:
+      type: array
+      default:
+        - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+          when: manual
+          allow_failure: true
+      description: 'Job rules. By default the review is started by hand, and never blocks the pipeline, on every merge request. Override to restrict or automate when the review runs.'
+---
+$[[ inputs.job_name ]]:
+  stage: $[[ inputs.stage ]]
+  image: $[[ inputs.job_image ]]
+  interruptible: true
+  resource_group: mr-review-$CI_MERGE_REQUEST_IID
+  rules: $[[ inputs.rules ]]
+  variables:
+    GIT_DEPTH: "0"  # Full history needed for merge-base diff
+    # The launcher self-updates in the background on first run: it sees the npm
+    # `latest` tag, then runs `npm i -g`, which deletes the installed package
+    # directory (including bin/ocr.js) before installing — racing `ocr review`
+    # and crashing it with ENOENT. Disable it so the installed version stays
+    # pinned.
+    OCR_NO_UPDATE: "1"
+    # Directory the bundled post_review.py and review rules are written to.
+    OCR_COMPONENT_DIR: $CI_PROJECT_DIR/.ocr/component
+  script:
+    # Write the bundled post_review.py and review rules to $OCR_COMPONENT_DIR.
+    - !reference [.open-code-review-assets, script]
+
+    # Install OpenCodeReview
+    # The npm version spec is pinned here for reproducible reviews.
+    - |
+      npm install -g "@alibaba-group/open-code-review@1.13.9" #TODO
+      echo "OpenCodeReview installed with version:" && ocr version || true
+
+    # Configure OCR
+    # The protocol is pinned to anthropic (suits the Metis endpoint). It is
+    # authoritative: do not run `ocr config set llm.use_anthropic false`
+    # afterwards, because that mirrors the protocol back to `openai`.
+    - |
+      : "${OCR_LLM_URL:?set OCR_LLM_URL in Settings -> CI/CD -> Variables}"
+      : "${OCR_LLM_AUTH_TOKEN:?set OCR_LLM_AUTH_TOKEN in Settings -> CI/CD -> Variables}"
+      : "${OCR_LLM_MODEL:?set OCR_LLM_MODEL in Settings -> CI/CD -> Variables}"
+      ocr config set llm.url "$OCR_LLM_URL"
+      ocr config set llm.auth_token "$OCR_LLM_AUTH_TOKEN"
+      ocr config set llm.model "$OCR_LLM_MODEL"
+      ocr config set llm.protocol anthropic
+      ocr config set llm.extra_body '{"thinking": {"type": "disabled"}}'
+      # Optional config: only written when the CI var is non-empty, so an unset
+      # variable does not clobber a previously-configured value.
+      if [ -n "$OCR_LANGUAGE" ]; then ocr config set language "$OCR_LANGUAGE"; fi
+      if [ -n "$OCR_LLM_AUTH_HEADER" ]; then ocr config set llm.auth_header "$OCR_LLM_AUTH_HEADER"; fi
+      if [ -n "$OCR_LLM_EXTRA_HEADERS" ]; then ocr config set llm.extra_headers "$OCR_LLM_EXTRA_HEADERS"; fi
+      # Optional: overrides the default extra_body above when non-empty.
+      if [ -n "$OCR_LLM_EXTRA_BODY" ]; then ocr config set llm.extra_body "$OCR_LLM_EXTRA_BODY"; fi
+      # OCR_LLM_TIMEOUT is read natively by OCR from the env (no `ocr config set`
+      # key exists for it); GitLab CI/CD variables are already exported into the
+      # job env, so leaving it unset/empty = use OCR's default.
+
+    # Run OCR review (use CI_COMMIT_SHA for --to to support both same-repo and forked MRs)
+    # Optional review knobs (passed when set; OCR_BACKGROUND and OCR_RULE have defaults):
+    #   OCR_REVIEW_CONCURRENCY -> --concurrency
+    #   OCR_BACKGROUND         -> --background (defaults to the MR title for
+    #                             same-project MRs when unset; never for forks)
+    #   OCR_RULE               -> --rule (defaults to the repo's ci/ocr-rules.json
+    #                             when present, else the Tapsell rules bundled
+    #                             with this component)
+    - |
+      mkdir -p .ocr
+      echo "Reviewing MR: ${CI_MERGE_REQUEST_SOURCE_BRANCH_NAME} against ${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}"
+      # The runner fetches only the checked-out ref, so origin/<target> may be
+      # absent; fetch it explicitly for --from.
+      git fetch --no-tags origin "+refs/heads/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}:refs/remotes/origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}"
+      ARGS=(--from "origin/${CI_MERGE_REQUEST_TARGET_BRANCH_NAME}" --to "${CI_COMMIT_SHA}" --format json --audience agent)
+      if [ -n "$OCR_REVIEW_CONCURRENCY" ]; then ARGS+=(--concurrency "$OCR_REVIEW_CONCURRENCY"); fi
+      # Background: OCR_BACKGROUND overrides; otherwise default to the MR title,
+      # but only for same-project MRs. Fork MR titles are submitter-controlled
+      # and would land in the LLM prompt as authoritative context.
+      # An empty override and an empty title leave --background off entirely.
+      BG="${OCR_BACKGROUND}"
+      if [ -z "$BG" ] && [ "${CI_MERGE_REQUEST_SOURCE_PROJECT_ID:-}" = "${CI_PROJECT_ID:-}" ]; then
+        BG="$CI_MERGE_REQUEST_TITLE"
+      fi
+      if [ -n "$BG" ]; then ARGS+=(--background "$BG"); fi
+      # Rules: OCR_RULE overrides; otherwise the repo's own ci/ocr-rules.json
+      # when it exists (a repo that already ships its rules keeps them);
+      # otherwise the Tapsell rules bundled with this component. A missing
+      # explicit OCR_RULE is operator error and fails loudly.
+      if [ -n "$OCR_RULE" ]; then
+        if [ ! -f "$OCR_RULE" ]; then
+          echo "error: OCR_RULE is set but the file does not exist: ${OCR_RULE}" >&2
+          exit 1
+        fi
+        RULE_FILE="$OCR_RULE"
+      elif [ -f ci/ocr-rules.json ]; then
+        RULE_FILE="ci/ocr-rules.json"
+      else
+        RULE_FILE="${OCR_COMPONENT_DIR}/ocr-rules.json"
+      fi
+      echo "Using review rules: ${RULE_FILE}"
+      ARGS+=(--rule "$RULE_FILE")
+      set +e
+      ocr review "${ARGS[@]}" > .ocr/ocr-result.json 2>.ocr/ocr-stderr.log
+      OCR_EXIT_CODE=$?
+      set -e
+      echo "OCR_EXIT_CODE=$OCR_EXIT_CODE"
+      echo "=== OCR result ==="
+      cat .ocr/ocr-result.json
+      echo "=== OCR stderr ==="
+      cat .ocr/ocr-stderr.log
+
+    # Post review comments to MR
+    # NB: run unconditionally so a failed or crashed OCR still surfaces its error
+    # on the MR (post_review.py posts an error note with OCR's message and stderr
+    # when OCR printed no usable result); the job-fail gate below then turns the
+    # pipeline red on a non-zero OCR exit.
+    # Capture the exit code so the gate below runs regardless of whether
+    # post_review.py failed on severity gating or a posting error.
+    - |
+      # Seed the dotenv artifact so it exists even if post_review.py dies on an
+      # unexpected exception before write_stats_file runs; the script overwrites
+      # it on every normal/early-exit path.
+      printf 'OCR_COMMENTS_TOTAL=0\nOCR_COMMENTS_INLINE=0\nOCR_COMMENTS_SUMMARY=0\nOCR_COMMENTS_ROUTED=0\nOCR_COMMENTS_SKIPPED=0\nOCR_COMMENTS_FAILED=0\nOCR_SUMMARY_URL=\n' > .ocr/ocr-stats.env
+      set +e
+      python3 "${OCR_COMPONENT_DIR}/post_review.py" .ocr/ocr-result.json
+      POST_EXIT_CODE=$?
+      set -e
+
+    # Fail the job on OCR error, severity gate, or a review that could not be
+    # published to the MR. post_review.py has already posted OCR's error to the
+    # MR summary by this point when it could, so the failure is visible both as
+    # a red pipeline and on the MR.
+    - |
+      # Default OCR/POST exit codes so the gate below is safe even if a
+      # prior step was skipped (e.g., post_review.py step never reached).
+      : "${OCR_EXIT_CODE:=0}"
+      : "${POST_EXIT_CODE:=0}"
+      if [ "$OCR_EXIT_CODE" != "0" ]; then
+        echo "ocr review exited with code ${OCR_EXIT_CODE}; see the OCR stderr above and the error note on the MR."
+        exit "$OCR_EXIT_CODE"
+      fi
+      if [ "$POST_EXIT_CODE" != "0" ]; then
+        echo "post_review.py exited with code ${POST_EXIT_CODE}; see its output above."
+        exit "$POST_EXIT_CODE"
+      fi
+
+  # Expose the review result, stderr, and posting stats to downstream jobs.
+  # The dotenv report carries OCR_COMMENTS_* and OCR_SUMMARY_URL.
+  artifacts:
+    when: always
+    expire_in: 1 week
+    paths:
+      - .ocr/ocr-result.json
+      - .ocr/ocr-stderr.log
+    reports:
+      dotenv: .ocr/ocr-stats.env
+
+# Bundled files: post_review.py and the Tapsell review rules, written to
+# $OCR_COMPONENT_DIR by the job. The region between the markers is generated
+# from open-code-review/assets/ by open-code-review/scripts/sync-assets.py;
+# edit the files in open-code-review/assets/ and re-run the script, never the
+# region itself.
+.open-code-review-assets:
+  script:
+    - |
+      # >>> BEGIN GENERATED ASSETS (open-code-review/scripts/sync-assets.py) >>>
+      mkdir -p "${OCR_COMPONENT_DIR}"
+      mkdir -p "${OCR_COMPONENT_DIR}/rules"
+      cat > "${OCR_COMPONENT_DIR}/ocr-rules.json" <<'OCR_ASSET_EOF'
+      {
+        "//": [
+          "Entries are evaluated in declaration order and the first matching entry wins; later entries are never considered. Keep the **/* catch-all last and add new path-specific rules above it.",
+          "Each rule value is a path to a Markdown file under rules/, resolved relative to this file's directory; OCR inlines the file content when the rule file is loaded.",
+          "Comment labels in every rule file mirror the review-mr skill's SKILL.md, and rules/kotlin.md mirrors the skill's kotlin-checklist.md; keep them in sync when either changes. OCR comments additionally show the finding's `(severity, category)` in the first line so both are visible on the MR; the human-review skill has no such metadata.",
+          "Unrecognized keys such as this one are ignored by OCR; it exists because JSON has no comments."
+        ],
+        "rules": [
+          {
+            "path": "**/{*.gradle.kts,libs.versions.toml}",
+            "rule": "rules/gradle.md",
+            "merge_system_rule": false
+          },
+          {
+            "path": "**/*.{kt,kts}",
+            "rule": "rules/kotlin.md",
+            "merge_system_rule": true
+          },
+          {
+            "path": "**/*",
+            "rule": "rules/common.md",
+            "merge_system_rule": true
+          }
+        ]
+      }
+      OCR_ASSET_EOF
+      cat > "${OCR_COMPONENT_DIR}/post_review.py" <<'OCR_ASSET_EOF'
+      #!/usr/bin/env python3
+
+      # SPDX-License-Identifier: Apache-2.0
+      # Copyright 2026 alibaba/open-code-review Contributors
+
+      """Post an OpenCodeReview result onto a GitLab merge request.
+
+      This is the CI-layer "glue" for GitLab, mirroring examples/gerrit_ci and
+      examples/gitflic_ci: it keeps platform-specific publishing out of the ``ocr``
+      binary and lives entirely in the pipeline.  It reads the JSON emitted by
+      ``ocr review --format json`` and posts it onto the merge request as GitLab
+      discussions:
+
+        - one inline discussion per comment that maps onto the diff,
+        - a single summary note collecting comments that could not be placed inline,
+        - a final summary note.
+
+      The script separates a transport-agnostic :func:`publish` (driven by an
+      injectable ``Poster`` object) from the GitLab REST transport :class:`GitLabPoster`,
+      so the full posting flow — including retry/backoff, rate-limit throttling,
+      idempotent reconciliation, incremental filtering and sticky summaries — can be
+      unit-tested with no network access and no wall-clock sleep cost.
+
+      Behaviors aligned with the GitHub Action ``post-review-comments.js``:
+
+        - conventional-comment first lines carrying the "(severity, category)"
+          decoration, with the legacy category/severity badge as a fallback only
+          when the content does not carry its own label,
+        - publication policy routing findings to the summary by severity/category,
+        - deterministic ordering before posting,
+        - detailed warning rendering,
+        - backtick-safe fenced code blocks in the fallback note,
+        - sticky summary (update-in-place across runs),
+        - incremental mode (skip comments overlapping prior bot discussions),
+        - idempotent retry (per-comment id tag; reconcile before retrying),
+        - 400 line-resolution fallback (classify against the MR diff, drop the
+          provably-out-of-diff ones),
+        - wait-until-reset when the primary rate limit is exhausted,
+        - dotenv stats output and optional severity-based job gating.
+
+      Hardening added in this repository (not part of the behaviors above):
+
+        - model-written text is escaped so it cannot run GitLab quick actions
+          (/approve, /merge, ...), and the inline suggestion fence cannot be closed
+          from inside the suggestion,
+        - every GitLab request has a socket timeout (OCR_REQUEST_TIMEOUT),
+        - an OCR result whose status is "failed" (or that cannot be read) becomes an
+          error note carrying OCR's message and stderr, and the job fails,
+        - the job fails when the summary note cannot be written, instead of passing
+          silently.
+
+      Standard library only (json, urllib) so it runs on any stock python3 image.
+      """
+
+      import argparse
+      import hashlib
+      import http.client
+      import json
+      import os
+      import random
+      import re
+      import secrets
+      import socket
+      import sys
+      import time
+      import urllib.error
+      import urllib.request
+
+      # Injectable so tests can run without real delays; production uses time.sleep.
+      _sleep = time.sleep
+
+
+      def log(msg):
+          print(msg, file=sys.stderr)
+
+
+      # --------------------------------------------------------------------------- #
+      # Constants (mirrors scripts/github-actions/post-review-comments.js)
+      # --------------------------------------------------------------------------- #
+
+      # HTML marker that tags the cross-run summary note so the sticky upsert can
+      # find it across runs. Embedded verbatim in the summary body.
+      SUMMARY_MARKER = "<!-- ocr-summary -->"
+
+      # Per-run HTML marker embedded alongside SUMMARY_MARKER so the non-sticky
+      # summary path can locate THIS run's note (find-by-tag) instead of always
+      # creating a new one. Lets the pre-review anchor and the finalize phase reuse
+      # the same note within a run, so non-sticky mode can show a live "posting…"
+      # body without producing duplicate notes. Format: <!-- ocr-summary-run:TAG -->.
+      def summary_tag_for(run_tag):
+          return "<!-- ocr-summary-run:%s -->" % run_tag
+
+
+      def wrap_summary_body(content, run_tag):
+          """Prefix the summary body with both the cross-run marker and the per-run tag.
+
+          Sticky mode finds the note by SUMMARY_MARKER (cross-run reuse); non-sticky
+          finds it by the per-run tag (run-internal reuse, run-external new). Both
+          markers are always embedded so the same body serves either matching mode.
+          """
+          return "%s\n%s\n%s" % (SUMMARY_MARKER, summary_tag_for(run_tag), content)
+
+      # Reason attached to comments that have no valid line range and therefore can
+      # never be posted as inline comments. Surfaced in the summary so every
+      # summary-only comment explains why it is here.
+      NO_LINE_REASON = "No line information provided"
+
+      # Reason attached to comments that have valid line info but could not be posted
+      # inline because the MR version/diff-refs endpoint was unavailable.
+      DIFF_REFS_UNAVAILABLE_REASON = "diff refs unavailable"
+
+      # Default IoU threshold for the incremental multi-line overlap test. Two
+      # multi-line comments are considered the same when their line-range IoU
+      # exceeds this value.
+      DEFAULT_OVERLAP_THRESHOLD = 0.6
+
+      # Enumerations for category/severity routing, sourced from the LLM output
+      # schema. Used both to validate the routing policy and to normalize metadata.
+      CATEGORIES = [
+          "bug", "security", "performance", "maintainability",
+          "test", "style", "documentation", "other",
+      ]
+      # Severity rank: higher = more severe. critical=4, high=3, medium=2, low=1.
+      SEVERITIES = ["critical", "high", "medium", "low"]
+      SEVERITY_RANK = {s: len(SEVERITIES) - i for i, s in enumerate(SEVERITIES)}
+
+      # Conventional Comments first line: "<label> (<severity>, <category>): <subject>".
+      # The review rules require this shape, so a conforming comment starts with its
+      # label and the legacy "[category · severity]" badge is suppressed (it would
+      # otherwise precede the label and break the format). Tolerates a missing or
+      # differently-worded decoration, markdown bold/backticks, and the full label
+      # vocabulary in case the model wraps them.
+      CONVENTIONAL_LABEL_RE = re.compile(
+          r"^\s*[*`]{0,2}\s*(issue|suggestion|question|thought|nitpick|praise|todo|note|chore)"
+          r"\s*(?:\([^)]*\))?\s*[*`]{0,2}\s*:",
+          re.IGNORECASE,
+      )
+
+      # Sentinel policy object: "do not route anything". Returned by build_policy on
+      # any parse problem so the partition loop falls open to today's behavior.
+      NO_ROUTING = {"route_by_severity": False, "severity_rank": -1,
+                    "route_by_category": False, "categories": set()}
+
+      # Substring that flags a discussion as authored by this bot (used for
+      # incremental history detection). The full per-comment id is matched by a
+      # plain substring in _is_comment_posted, so no regex is needed here.
+      _BOT_MARKER = "<!-- ocr-"
+
+      # GitLab returns 400 (not 422) when a discussion position cannot be resolved.
+      # These patterns classify such a body as a line-resolution failure so the
+      # diff-inventory fallback can decide drop-vs-keep. Defensive and intentionally
+      # broad: a false positive only triggers classification, which on an incomplete
+      # inventory returns "unknown" (keeps the current fallback behavior).
+      LINE_RESOLUTION_PATTERNS = [
+          re.compile(p, re.IGNORECASE) for p in [
+              r"new_line", r"old_line", r"line_range", r"line_code", r"position",
+              r"out of (the )?diff", r"could not be resolved", r"is invalid",
+              r"line (range )?out of range",
+          ]
+      ]
+
+      # GitLab runs a quick action (/approve, /merge, /assign, ...) for any note line
+      # that starts with "/" and a command name, as the user that owns the API token.
+      # This script posts text written by an LLM that has read an author-controlled
+      # diff, so such lines must never reach a note unescaped (see
+      # escape_quick_actions). Deliberately generic ("/" followed by any letter)
+      # rather than a list of command names, which differs between GitLab versions.
+      QUICK_ACTION_LINE_RE = re.compile(r"^([ \t]*)/(?=[A-Za-z])", re.MULTILINE)
+
+      # OCR result statuses that mean the review itself failed. OCR prints "failed",
+      # together with "comments": null and a non-zero exit, when every file review
+      # failed (for example a wrong LLM URL or token).
+      FAILED_STATUSES = frozenset(("failed", "error"))
+
+      # Socket timeout, in seconds, for each GitLab API request. Without one a stalled
+      # connection blocks the job (and the per-MR resource group) until the job times out.
+      DEFAULT_REQUEST_TIMEOUT = 30.0
+
+
+      # --------------------------------------------------------------------------- #
+      # Comment formatting + publication policy (pure)
+      # --------------------------------------------------------------------------- #
+
+
+      def sanitize_metadata(value):
+          """Strip C0/C1 control characters from a metadata value."""
+          if value is None:
+              return ""
+          return re.sub(r"[\x00-\x1f\x7f-\x9f]", "", str(value))
+
+
+      def escape_quick_actions(text):
+          """Escape the lines of ``text`` that GitLab would run as quick actions.
+
+          GitLab deletes carriage returns before it looks for commands, so they are
+          dropped here as well; otherwise a line starting with ``\\r/approve`` would
+          slip past this check and still run. A backslash before the slash removes the
+          command while Markdown still renders ``\\/`` as ``/``. For multi-line text
+          that starts at the beginning of a line; see :func:`single_line` for values
+          interpolated into the middle of one.
+          """
+          text = "" if text is None else str(text)
+          return QUICK_ACTION_LINE_RE.sub(r"\1\\/", text.replace("\r", ""))
+
+
+      def has_quick_action_line(text):
+          """True when some line of ``text`` would run as a GitLab quick action."""
+          text = "" if text is None else str(text)
+          return QUICK_ACTION_LINE_RE.search(text.replace("\r", "")) is not None
+
+
+      def single_line(text):
+          """Collapse ``text`` onto one line so it cannot start a new note line.
+
+          For untrusted values interpolated into the middle of a line (file paths,
+          warning fields, error bodies), where :func:`escape_quick_actions` does not
+          apply because they never begin a line.
+          """
+          return re.sub(r"[\r\n]+", " ", "" if text is None else str(text))
+
+
+      def is_conventional(comment):
+          """True when ``comment``'s content already starts with a Conventional Comments label.
+
+          Conforming comments carry their own ``<label> (<severity>, <category>):
+          <subject>`` first line, so the badge is redundant and would precede the
+          label. Non-conforming output (including prose such as ``Note: ...``) keeps
+          the badge as a visible fallback.
+          """
+          content = str((comment or {}).get("content", "") or "")
+          return CONVENTIONAL_LABEL_RE.match(content) is not None
+
+
+      def build_badge(comment):
+          """Build the ``[category · severity]`` badge (middot U+00B7).
+
+          Byte-matches the CLI's buildBadge degeneration so review output is
+          consistent across surfaces. Returns "" when neither is present, so callers
+          can prepend conditionally without leaving a blank line.
+          """
+          category = sanitize_metadata(comment.get("category") if comment else None)
+          severity = sanitize_metadata(comment.get("severity") if comment else None)
+          if category and severity:
+              return "[%s · %s]" % (category, severity)
+          if category:
+              return "[%s]" % category
+          if severity:
+              return "[%s]" % severity
+          return ""
+
+
+      def build_policy(severity_threshold, categories):
+          """Parse the publication policy from the raw opt-in inputs.
+
+          Returns a normalized policy dict, or :data:`NO_ROUTING` when no routing is
+          requested or any value is malformed (fail-open for the policy itself).
+          """
+          route_by_severity = False
+          severity_rank = -1
+          if severity_threshold:
+              norm = str(severity_threshold).strip().lower()
+              if norm in SEVERITY_RANK:
+                  route_by_severity = True
+                  severity_rank = SEVERITY_RANK[norm]
+
+          route_by_category = False
+          category_set = set()
+          if categories:
+              tokens = [t.strip().lower() for t in str(categories).split(",") if t.strip()]
+              for t in tokens:
+                  if t in CATEGORIES:
+                      category_set.add(t)
+              if category_set:
+                  route_by_category = True
+
+          if not route_by_severity and not route_by_category:
+              return NO_ROUTING
+          return {"route_by_severity": route_by_severity, "severity_rank": severity_rank,
+                  "route_by_category": route_by_category, "categories": category_set}
+
+
+      def route_comment(comment, policy):
+          """Decide whether a comment routes to the summary per the policy.
+
+          Returns ``{"routed": True, "reason": str}`` or ``{"routed": False}``. A
+          finding matches when its severity is at-or-below the threshold OR its
+          category is in the category list. Unknown/malformed metadata never matches.
+          """
+          if not policy or (not policy.get("route_by_severity") and not policy.get("route_by_category")):
+              return {"routed": False}
+          cat_raw = sanitize_metadata(comment.get("category") if comment else None).strip().lower()
+          sev_raw = sanitize_metadata(comment.get("severity") if comment else None).strip().lower()
+          cat_known = cat_raw != "" and cat_raw in CATEGORIES
+          sev_known = sev_raw != "" and sev_raw in SEVERITY_RANK
+
+          if policy.get("route_by_severity") and sev_known and SEVERITY_RANK[sev_raw] <= policy["severity_rank"]:
+              suffix = " · category %s" % cat_raw if cat_known else ""
+              return {"routed": True, "reason": "Routed to summary (severity %s%s)" % (sev_raw, suffix)}
+          if policy.get("route_by_category") and cat_known and cat_raw in policy["categories"]:
+              suffix = " · severity %s" % sev_raw if sev_known else ""
+              return {"routed": True, "reason": "Routed to summary (category %s%s)" % (cat_raw, suffix)}
+          return {"routed": False}
+
+
+      def sort_to_send(items):
+          """Deterministically order items (path -> start_line -> end_line -> index).
+
+          Returns a NEW list. Stable ordering means identical reruns produce identical
+          post sequences, which is what makes idempotency reconciliation reproducible.
+          """
+          decorated = []
+          for orig_index, it in enumerate(items):
+              c = it["comment"]
+              decorated.append((
+                  str(c.get("path", "")),
+                  (_num(c.get("start_line")) or 0),
+                  (_num(c.get("end_line")) or 0),
+                  orig_index,
+                  it,
+              ))
+          decorated.sort(key=lambda t: (t[0], t[1], t[2], t[3]))
+          return [t[4] for t in decorated]
+
+
+      def safe_fence(content):
+          """Pick a backtick fence long enough to enclose ``content`` (min 3)."""
+          text = str(content or "")
+          max_ticks = 0
+          for run in re.findall(r"`+", text):
+              max_ticks = max(max_ticks, len(run))
+          return "`" * max(3, max_ticks + 1)
+
+
+      def fenced_block(content, language=""):
+          """Render ``content`` as a fenced code block with a safe fence."""
+          text = str(content or "")
+          fence = safe_fence(text)
+          block = fence + language + "\n" + text
+          if not text.endswith("\n"):
+              block += "\n"
+          return block + fence
+
+
+      def format_comment(comment, comment_id=None):
+          """Assemble the visible inline-discussion body.
+
+          The per-comment id tag (when provided) is prepended as an HTML comment so
+          :func:`reconcile_posted_id` can match it back on retry. When the content
+          is not already a conventional comment, the category/severity badge is
+          prepended on its own line as a fallback; conforming content starts with its
+          own label line. The suggestion uses GitLab's ``suggestion:-N+0`` info
+          string, where ``N`` is the number of extra lines above the anchor covered
+          by a multiline span (``0`` for a single line), so the "Apply suggestion"
+          button rewrites the whole existing block.
+          """
+          body = ""
+          if comment_id:
+              body += "<!-- %s -->\n" % comment_id
+          if not is_conventional(comment):
+              badge = build_badge(comment)
+              if badge:
+                  body += badge + "\n"
+          body += escape_quick_actions(comment.get("content", ""))
+          suggestion = comment.get("suggestion_code", "")
+          existing = comment.get("existing_code", "")
+          # "Apply suggestion" commits the code verbatim, so unlike the prose it cannot
+          # be escaped. It sits in a fence that no backtick run inside it can close (a
+          # fixed three-backtick fence would let the rest of the suggestion spill out
+          # as note text), and it is left out when a line would run as a quick action.
+          if suggestion and existing and not has_quick_action_line(suggestion):
+              span = comment_span(comment)
+              suggestion_offset = span["end"] - span["start"] if span is not None and span["multiline"] else 0
+              fence = safe_fence(suggestion)
+              body += "\n\n**Suggestion:**\n"
+              body += "%ssuggestion:-%d+0\n%s\n%s" % (fence, suggestion_offset, suggestion, fence)
+          return body
+
+
+      def format_comment_fallback(comment, reason=None):
+          """Format a comment for fallback (non-inline) display in a note.
+
+          Uses ``<details><summary>`` HTML so the suggested change is collapsible.
+          The Before/After blocks use :func:`fenced_block` so code containing
+          backticks still renders.
+          """
+          path = single_line(comment.get("path", "unknown"))
+          start_line = comment.get("start_line", 0)
+          end_line = comment.get("end_line", 0)
+          content = escape_quick_actions(comment.get("content", ""))
+          reason = single_line(reason) if reason else reason
+
+          md = ""
+          if not is_conventional(comment):
+              badge = build_badge(comment)
+              if badge:
+                  md += badge + "\n"
+          md += "### 📄 `%s`" % path
+          if start_line and end_line:
+              md += " (L%d-L%d)" % (start_line, end_line)
+          md += "\n\n"
+          if reason:
+              md += "⚠️ Could not be posted inline: %s\n\n" % reason
+          md += content
+
+          existing = comment.get("existing_code", "")
+          suggestion = comment.get("suggestion_code", "")
+          if suggestion and existing:
+              md += "\n\n<details><summary>💡 Suggested Change</summary>\n\n"
+              md += "**Before:**\n" + fenced_block(escape_quick_actions(existing)) + "\n\n"
+              md += "**After:**\n" + fenced_block(escape_quick_actions(suggestion)) + "\n\n"
+              md += "</details>"
+          return md
+
+
+      def format_warning_entry(w):
+          """Format a single warning as a compact ``file (type): message`` bullet."""
+          if w is None:
+              return ""
+          # Warnings come from OCR and can echo model or file text, and each one is a
+          # bullet, so they are flattened onto a single line.
+          if isinstance(w, str):
+              return single_line(w)
+          if isinstance(w, dict):
+              prefix_parts = []
+              if w.get("file") and str(w["file"]) != "":
+                  prefix_parts.append("`%s`" % single_line(w["file"]))
+              if w.get("type") and str(w["type"]) != "":
+                  prefix_parts.append("(`%s`)" % single_line(w["type"]))
+              prefix = " ".join(prefix_parts)
+              msg = single_line(w.get("message")) if w.get("message") is not None else ""
+              if prefix and msg:
+                  return "%s: %s" % (prefix, msg)
+              if msg:
+                  return msg
+              if prefix:
+                  return prefix
+              try:
+                  return json.dumps(w)
+              except (TypeError, ValueError):
+                  return str(w)
+          return str(w)
+
+
+      def format_warnings(warnings):
+          """Render warnings as a bulleted list under a heading ("" when empty)."""
+          if not warnings:
+              return ""
+          body = "\n\n---\n\n⚠️ **Warnings:**"
+          for w in warnings:
+              body += "\n- %s" % format_warning_entry(w)
+          return body
+
+
+      def build_summary_body(total, inline, summary, skipped, routed, failed, warnings):
+          """Merged summary header. Counts are mutually exclusive and sum to total."""
+          body = "🔍 **OpenCodeReview** found **%d** issue(s) in this MR." % total
+          if total > 0:
+              body += "\n- ✅ Successfully posted inline: %d comment(s)" % inline
+              if summary > 0:
+                  body += "\n- 📝 In summary (no line info): %d comment(s)" % summary
+              if routed > 0:
+                  body += "\n- 📋 Routed to summary by policy: %d comment(s)" % routed
+              if skipped > 0:
+                  body += "\n- ⏭️ Skipped (overlap with history): %d comment(s)" % skipped
+              if failed > 0:
+                  body += "\n- ❌ Failed to post inline: %d comment(s)" % failed
+          if warnings:
+              body += "\n\n⚠️ %d warning(s) occurred during review." % len(warnings)
+          return body
+
+
+      def build_pre_review_summary_body(total, no_line, routed, warnings):
+          """Summary body shown in the sticky anchor while inline comments post."""
+          body = "🔍 **OpenCodeReview** found **%d** issue(s) in this MR." % total
+          if total > 0:
+              body += "\n- ⏳ _Posting review comments…_"
+              if routed:
+                  body += "\n- 📋 Routed to summary by policy: %d comment(s)" % len(routed)
+          if warnings:
+              body += "\n\n⚠️ %d warning(s) occurred during review." % len(warnings)
+          body += format_summary_comments(no_line)
+          body += format_summary_comments(routed)
+          body += format_warnings(warnings)
+          return body
+
+
+      def format_summary_comments(items):
+          """Render a list of ``{comment, reason}`` as a continuous block."""
+          body = ""
+          for item in items:
+              body += "\n\n---\n\n"
+              body += format_comment_fallback(item["comment"], item.get("reason"))
+          return body
+
+
+      # --------------------------------------------------------------------------- #
+      # Incremental overlap helpers (pure)
+      # --------------------------------------------------------------------------- #
+
+
+      def resolve_threshold(threshold):
+          try:
+              n = float(threshold)
+          except (TypeError, ValueError):
+              return DEFAULT_OVERLAP_THRESHOLD
+          return n if 0 < n <= 1 else DEFAULT_OVERLAP_THRESHOLD
+
+
+      def _num(v):
+          if v is None or v == "":
+              return None
+          try:
+              n = int(v)
+          except (TypeError, ValueError):
+              return None
+          return n if n >= 1 else None
+
+
+      def comment_span(comment):
+          """Resolve a review comment into a line span tagged single/multi-line."""
+          s = _num(comment.get("start_line"))
+          e = _num(comment.get("end_line"))
+          if s is None and e is None:
+              return None
+          if s is not None and e is not None and s != e:
+              return {"start": min(s, e), "end": max(s, e), "multiline": True}
+          single = e if e is not None else s
+          return {"start": single, "end": single, "multiline": False}
+
+
+      def position_span(position):
+          """Resolve a GitLab discussion position into a line span (or None)."""
+          if not position:
+              return None
+          line_range = position.get("line_range")
+          if line_range:
+              start = line_range.get("start") or {}
+              end = line_range.get("end") or {}
+              s = _num(start.get("new_line"))
+              e = _num(end.get("new_line"))
+              if s is not None and e is not None:
+                  if s != e:
+                      return {"start": min(s, e), "end": max(s, e), "multiline": True}
+                  return {"start": s, "end": s, "multiline": False}
+              return None
+          nl = _num(position.get("new_line"))
+          if nl is not None:
+              return {"start": nl, "end": nl, "multiline": False}
+          return None
+
+
+      def same_comment_span(cur, other, threshold):
+          """IoU-based same-comment predicate (strict: equal-to-threshold is NOT a match)."""
+          if cur["multiline"] != other["multiline"]:
+              return False
+          if not cur["multiline"]:
+              return cur["start"] == other["start"]
+          overlap = min(cur["end"], other["end"]) - max(cur["start"], other["start"]) + 1
+          if overlap <= 0:
+              return False
+          union = (cur["end"] - cur["start"] + 1) + (other["end"] - other["start"] + 1) - overlap
+          if union <= 0:
+              return False
+          return overlap / float(union) > threshold
+
+
+      def overlaps_history(comment, cur_span, history, threshold):
+          """True when ``cur_span`` overlaps any prior bot discussion on the same path."""
+          if cur_span is None:
+              return False
+          t = resolve_threshold(threshold)
+          path = comment.get("path")
+          for h in history:
+              if h.get("path") != path:
+                  continue
+              if same_comment_span(cur_span, h["span"], t):
+                  return True
+          return False
+
+
+      # --------------------------------------------------------------------------- #
+      # 400 line-resolution fallback helpers (pure)
+      # --------------------------------------------------------------------------- #
+
+
+      def is_line_resolution_failure(error_body):
+          """Classify a 400 error body as a position/line-resolution failure."""
+          if not error_body:
+              return False
+          text = str(error_body).lower()
+          return any(p.search(text) for p in LINE_RESOLUTION_PATTERNS)
+
+
+      def parse_diff_hunk_inventory(patch):
+          """Parse a unified-diff patch into per-hunk new-file line ranges.
+
+          Returns ``(ranges, complete)``. ``complete`` is False when the patch looks
+          truncated (observed hunk length != declared), so the caller declines to
+          prove a comment out-of-diff on partial data.
+          """
+          if not patch:
+              return [], False
+          ranges = []
+          hunk_header_re = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+          lines = str(patch).split("\n")
+          current = None
+          saw_hunk = False
+          complete = True
+
+          def flush():
+              nonlocal complete
+              if not current:
+                  return
+              if current["observed"] != current["expected"]:
+                  complete = False
+              if current["end"] >= current["start"]:
+                  ranges.append({"start": current["start"], "end": current["end"]})
+
+          for line in lines:
+              match = hunk_header_re.match(line)
+              if match:
+                  flush()
+                  start = int(match.group(1))
+                  expected = 1 if match.group(2) is None else int(match.group(2))
+                  current = {"start": start, "end": start - 1, "next": start,
+                             "expected": expected, "observed": 0}
+                  saw_hunk = True
+                  continue
+              if not current:
+                  continue
+              if line.startswith("\\") or line.startswith("-"):
+                  continue
+              if line.startswith("+") or line.startswith(" "):
+                  current["end"] = current["next"]
+                  current["next"] += 1
+                  current["observed"] += 1
+          flush()
+          return ranges, (saw_hunk and complete)
+
+
+      def build_new_line_positions(patch):
+          """Map each new-file line number to its diff position within a patch.
+
+          Returns ``{new_line: {"type": "new"|"context", "old_line": int|None}}``.
+          Added lines are ``"new"`` (no old-file counterpart, so ``old_line`` is
+          ``None``); unchanged context lines carry their real ``old_line``. Removed
+          lines have no new-file position and are omitted. Empty/blank patches yield
+          an empty map. Line classification mirrors :func:`parse_diff_hunk_inventory`
+          (only ``+`` and space-prefixed lines advance the new-file counter).
+          """
+          positions = {}
+          if not patch:
+              return positions
+          hunk_header_re = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
+          old_ln = new_ln = 0
+          in_hunk = False
+          for line in str(patch).split("\n"):
+              match = hunk_header_re.match(line)
+              if match:
+                  old_ln = int(match.group(1))
+                  new_ln = int(match.group(2))
+                  in_hunk = True
+                  continue
+              if not in_hunk or line.startswith("\\"):
+                  continue
+              if line.startswith("+"):
+                  positions[new_ln] = {"type": "new", "old_line": None}
+                  new_ln += 1
+              elif line.startswith("-"):
+                  old_ln += 1
+              elif line.startswith(" "):
+                  positions[new_ln] = {"type": "context", "old_line": old_ln}
+                  old_ln += 1
+                  new_ln += 1
+          return positions
+
+
+      def resolve_line_range_boundary(path_sha1, new_line, positions):
+          """Build a GitLab ``line_range`` boundary for ``new_line``.
+
+          Returns ``None`` when the line is not a resolvable new-file position, so the
+          caller can decline to attach ``line_range`` rather than emit a code GitLab
+          would reject. Added lines use ``<sha>_0_<new>`` with ``type: "new"``;
+          unchanged context lines use ``<sha>_<old>_<new>`` with their real old line.
+          """
+          entry = positions.get(new_line)
+          if entry is None:
+              return None
+          if entry["type"] == "new":
+              return {
+                  "line_code": "%s_0_%d" % (path_sha1, new_line),
+                  "type": "new",
+                  "old_line": None,
+                  "new_line": new_line,
+              }
+          old_line = entry["old_line"]
+          return {
+              "line_code": "%s_%d_%d" % (path_sha1, old_line, new_line),
+              "type": None,
+              "old_line": old_line,
+              "new_line": new_line,
+          }
+
+
+      def build_line_range(diff, path, span):
+          """Resolve a multiline ``span`` into a GitLab ``line_range`` from ``diff``.
+
+          Returns ``None`` when the inventory lacks per-line positions for ``path`` or
+          either boundary cannot be resolved, letting the caller fall back to a
+          single-line position instead of posting a code GitLab cannot anchor.
+          """
+          positions = ((diff or {}).get("positions") or {}).get(path)
+          if not positions:
+              return None
+          path_sha1 = hashlib.sha1(path.encode("utf-8")).hexdigest()
+          start = resolve_line_range_boundary(path_sha1, span["start"], positions)
+          end = resolve_line_range_boundary(path_sha1, span["end"], positions)
+          if start is None or end is None:
+              return None
+          return {"start": start, "end": end}
+
+
+      def classify_comment_against_diff(comment, diff):
+          """Tri-state: ``"valid"`` | ``"invalid"`` | ``"unknown"``.
+
+          ``invalid`` is provably outside the diff; ``unknown`` means we could not
+          prove anything (truncated/empty inventory), so the caller keeps the
+          pre-existing fallback behavior.
+          """
+          if not diff or not diff.get("complete"):
+              return "unknown"
+          path = comment.get("path")
+          known = diff.get("known") or set()
+          if path not in known:
+              return "invalid"
+          files = diff.get("files") or {}
+          ranges = files.get(path)
+          if not ranges:
+              return "unknown"
+          start_line = _num(comment.get("start_line"))
+          end_line = _num(comment.get("end_line"))
+          if end_line is None:
+              return "unknown"
+          if start_line is None:
+              start_line = end_line
+          if start_line > end_line:
+              return "invalid"
+          for r in ranges:
+              if start_line >= r["start"] and end_line <= r["end"]:
+                  return "valid"
+          return "invalid"
+
+
+      # --------------------------------------------------------------------------- #
+      # GitLab REST transport
+      # --------------------------------------------------------------------------- #
+
+
+      def _get_header(headers, name):
+          """Case-insensitive header lookup."""
+          if name in headers:
+              val = headers[name]
+          elif name.lower() in headers:
+              val = headers[name.lower()]
+          else:
+              return None
+          return str(val).strip() if val is not None else None
+
+
+      def _parse_rate_limit_header(headers, name):
+          val = _get_header(headers, name)
+          if val is None:
+              return None
+          try:
+              return int(val)
+          except (ValueError, TypeError):
+              return None
+
+
+      def _api_request_once(api_base, token, auth_header, endpoint, data=None, method="GET",
+                            timeout=DEFAULT_REQUEST_TIMEOUT):
+          """Single GitLab API attempt. Returns a rich result dict (no retry).
+
+          ``timeout`` bounds every blocking socket operation (connect, send, each
+          read); without it a stalled connection would block the job indefinitely.
+          """
+          url = "%s%s" % (api_base, endpoint)
+          headers = {auth_header: token, "Content-Type": "application/json"}
+          body = json.dumps(data).encode("utf-8") if data is not None else None
+          req = urllib.request.Request(url, data=body, headers=headers, method=method)
+          try:
+              with urllib.request.urlopen(req, timeout=timeout) as resp:
+                  raw = resp.read().decode("utf-8", "replace")
+                  try:
+                      resp_data = json.loads(raw) if raw else None
+                  except ValueError:
+                      resp_data = None
+                  h = dict(resp.headers) if hasattr(resp, "headers") else {}
+                  remaining = _parse_rate_limit_header(h, "RateLimit-Remaining")
+                  limit = _parse_rate_limit_header(h, "RateLimit-Limit")
+                  if remaining is not None and limit is not None:
+                      log("RateLimit: %s/%s remaining for %s" % (remaining, limit, endpoint))
+                  return {"success": True, "data": resp_data,
+                          "http_status": getattr(resp, "status", 200),
+                          "headers": h, "error_body": None,
+                          "is_rate_limit_exhausted": False, "is_transient": False,
+                          "is_network_error": False, "rate_limit_remaining": remaining}
+          except urllib.error.HTTPError as e:
+              try:
+                  error_body = e.read().decode("utf-8", "replace")
+              except (OSError, http.client.HTTPException):
+                  # The error body can stall or be cut short; with a timeout set that
+                  # raises here rather than hanging. The status code is still usable.
+                  error_body = ""
+              h = dict(e.headers) if hasattr(e, "headers") else {}
+              is_rate = e.code == 429 or (
+                  e.code == 403 and any(kw in error_body.lower() for kw in
+                                        ["retry later", "rate limit", "too many requests", "abuse"])
+              )
+              is_transient = (500 <= e.code < 600) or e.code == 408
+              rl_remaining = _parse_rate_limit_header(h, "RateLimit-Remaining")
+              return {"success": False, "data": None, "http_status": e.code,
+                      "headers": h, "error_body": error_body,
+                      "is_rate_limit_exhausted": is_rate, "is_transient": is_transient,
+                      "is_network_error": False, "rate_limit_remaining": rl_remaining}
+          except urllib.error.URLError as e:
+              if isinstance(e.reason, (socket.timeout, TimeoutError)):
+                  return {"success": False, "data": None, "http_status": None,
+                          "headers": {}, "error_body": "network timeout",
+                          "is_rate_limit_exhausted": False, "is_transient": False,
+                          "is_network_error": True, "rate_limit_remaining": None}
+              return {"success": False, "data": None, "http_status": None,
+                      "headers": {}, "error_body": str(e.reason),
+                      "is_rate_limit_exhausted": False, "is_transient": True,
+                      "is_network_error": True, "rate_limit_remaining": None}
+          except (OSError, http.client.HTTPException, ValueError) as e:
+              # Transport failures urllib does not wrap in URLError (RemoteDisconnected,
+              # IncompleteRead, SSL errors, malformed URLs) are returned as failure
+              # results so callers' retry/fallback logic handles them uniformly.
+              return {"success": False, "data": None, "http_status": None,
+                      "headers": {}, "error_body": str(e) or e.__class__.__name__,
+                      "is_rate_limit_exhausted": False, "is_transient": True,
+                      "is_network_error": True, "rate_limit_remaining": None}
+
+
+      def _compute_retry_delay(resp, attempt, config):
+          """Compute a retry delay (seconds) for a failed attempt, or None if not retryable.
+
+          Order: Retry-After header -> wait-until-reset (primary limit exhausted) ->
+          exponential backoff. Cap applied before ±25% jitter, matching the prior
+          implementation so existing timing tests stay exact.
+          """
+          is_rate = resp.get("is_rate_limit_exhausted")
+          is_transient = resp.get("is_transient")
+          if not is_rate and not is_transient:
+              return None
+          headers = resp.get("headers") or {}
+          max_retry_delay = config["max_retry_delay"]
+          retry_base_delay = config["retry_base_delay"]
+          transient_base_delay = config["transient_base_delay"]
+
+          retry_after = _get_header(headers, "Retry-After")
+          if retry_after:
+              try:
+                  base = float(retry_after)
+              except ValueError:
+                  base = retry_base_delay * (2 ** attempt)
+          elif is_rate:
+              remaining = _parse_rate_limit_header(headers, "RateLimit-Remaining")
+              reset = _get_header(headers, "RateLimit-Reset")
+              if reset is not None and remaining == 0:
+                  try:
+                      rv = float(reset)
+                  except ValueError:
+                      rv = None
+                  if rv is not None:
+                      # GitLab documents RateLimit-Reset as seconds-to-reset; some
+                      # proxies emit an epoch. Defensively handle both.
+                      if rv > 1e9:
+                          base = max(0.0, rv - time.time())
+                      else:
+                          base = rv
+                      if base <= 0:
+                          # A stale epoch (clock skew) or an explicit 0 would retry
+                          # immediately against an exhausted limit; back off instead.
+                          base = retry_base_delay * (2 ** attempt)
+                  else:
+                      base = retry_base_delay * (2 ** attempt)
+              else:
+                  base = retry_base_delay * (2 ** attempt)
+          else:
+              base = transient_base_delay * (2 ** attempt)
+
+          delay = min(base, max_retry_delay)
+          delay = delay * (0.75 + random.random() * 0.5)
+          return delay
+
+
+      def _api_request_with_retry(api_base, token, auth_header, config, endpoint,
+                                  data=None, method="GET"):
+          """Make a GitLab API request with retry on rate-limit and transient errors.
+
+          Used for reads and note updates (discussions and summary-note creation go
+          through the idempotency-aware poster methods). Returns the rich result dict
+          from :func:`_api_request_once`.
+          """
+          max_retries = config["max_retries"]
+          last = None
+          for attempt in range(max_retries + 1):
+              last = _api_request_once(api_base, token, auth_header, endpoint, data, method,
+                                       timeout=config.get("request_timeout", DEFAULT_REQUEST_TIMEOUT))
+              if last["success"]:
+                  return last
+              retryable = last["is_rate_limit_exhausted"] or last["is_transient"]
+              if not (retryable and attempt < max_retries):
+                  return last
+              delay = _compute_retry_delay(last, attempt, config)
+              if delay is not None:
+                  rl_info = ""
+                  rl_remaining = last.get("rate_limit_remaining")
+                  if rl_remaining is not None:
+                      rl_info = " (RateLimit-Remaining: %s)" % rl_remaining
+                  reason = "rate limit" if last["is_rate_limit_exhausted"] else "transient error (HTTP %s)" % last.get("http_status")
+                  log("%s hit for %s, retrying in %.1fs (attempt %d/%d)%s"
+                      % (reason, endpoint, delay, attempt + 1, max_retries, rl_info))
+                  _sleep(delay)
+          return last
+
+
+      def _maybe_reached_server(resp):
+          """True when a failed request may still have landed on the server."""
+          status = resp.get("http_status")
+          if status is None:
+              return True
+          return status >= 500 or status == 408
+
+
+      def fetch_diff_refs(api_base, token, auth_header, config, expected_shas=None):
+          """Fetch MR diff refs from the ``/versions`` endpoint (or None on failure).
+
+          When ``expected_shas`` is provided (e.g. ``{"head": ..., "base": ...}``,
+          sourced from the OCR result manifest), select the version whose
+          ``head_commit_sha`` (and, when both are supplied, ``base_commit_sha``)
+          matches what OCR actually reviewed. Without a match — or when
+          ``expected_shas`` is empty — fall back to the newest version by
+          ``created_at``.
+
+          Picking the wrong version is the root cause of GitLab's
+          ``:line_code=>["can't be blank", "must be a valid line code"]`` 400: the
+          MR can be force-pushed or gain a follow-up commit after OCR ran, so
+          ``versions[0]`` no longer describes the diff OCR commented on, and every
+          inline position then fails to resolve. Matching on the manifest's resolved
+          SHAs keeps the position's ``base_sha``/``head_sha`` aligned with the diff
+          OCR actually reviewed.
+          """
+          resp = _api_request_with_retry(api_base, token, auth_header, config,
+                                         "/versions", method="GET")
+          if not (resp and resp.get("success")):
+              log("[diff-refs] failed to fetch MR versions (%s); "
+                  "inline comments cannot be positioned and will be skipped."
+                  % _describe_failure(resp))
+              return None
+          versions = resp.get("data") or []
+          if not versions:
+              return None
+          chosen = _pick_version(versions, expected_shas)
+          return {"base_sha": chosen.get("base_commit_sha", ""),
+                  "start_sha": chosen.get("start_commit_sha", ""),
+                  "head_sha": chosen.get("head_commit_sha", "")}
+
+
+      def _pick_version(versions, expected_shas):
+          """Select the MR diff version that matches what OCR reviewed.
+
+          Prefers an exact ``head_commit_sha`` (and ``base_commit_sha`` when both
+          are supplied) match; logs a warning and falls back to the newest version
+          by ``created_at`` when no version matches, so inline posting is still
+          attempted (the per-comment 400 line-resolution fallback handles any
+          residual mismatch). Without ``expected_shas``, returns the newest
+          version explicitly sorted by ``created_at`` (the API does not guarantee
+          insertion order across GitLab versions / mirrors).
+          """
+          expected_head = (expected_shas or {}).get("head")
+          expected_base = (expected_shas or {}).get("base")
+          if expected_head:
+              for v in versions:
+                  if v.get("head_commit_sha") != expected_head:
+                      continue
+                  if expected_base and v.get("base_commit_sha") != expected_base:
+                      continue
+                  return v
+              log("[diff-refs] no MR version matches OCR reviewed SHAs "
+                  "(expected head=%s base=%s); falling back to newest version."
+                  % (expected_head, expected_base or "(any)"))
+          return sorted(versions, key=lambda v: v.get("created_at") or "",
+                         reverse=True)[0]
+
+
+      def _extract_expected_shas(result):
+          """Pull the SHAs OCR actually reviewed out of the result manifest.
+
+          Returns ``{"head": ..., "base": ...}`` (either key may be absent) or
+          ``{}`` when the manifest is absent (older OCR or non-range mode), in
+          which case ``fetch_diff_refs`` falls back to the newest MR version.
+          """
+          manifest_input = (result.get("manifest") or {}).get("input") or {}
+          shas = {}
+          head = str(manifest_input.get("resolved_head") or "").strip()
+          base = str(manifest_input.get("resolved_base") or "").strip()
+          if head:
+              shas["head"] = head
+          if base:
+              shas["base"] = base
+          return shas
+
+
+      class GitLabPoster:
+          """Transport object encapsulating all GitLab REST operations.
+
+          Discussions are posted through :meth:`post_discussion`, which owns an
+          idempotency-aware retry loop: on a maybe-reached-server failure it queries
+          existing discussions for the embedded per-comment id before retrying, so a
+          5xx/timeout that actually landed never produces a duplicate. Summary-note
+          creation (:meth:`post_note` with a marker) reconciles the same way, by
+          listing notes for the embedded summary marker instead of retrying blind.
+          Reads and note updates use :func:`_api_request_with_retry`.
+          """
+
+          MAX_PAGES = 10
+
+          def __init__(self, api_base, token, auth_header, config):
+              self.api_base = api_base
+              self.token = token
+              self.auth_header = auth_header
+              self.config = config
+              self.timeout = config.get("request_timeout", DEFAULT_REQUEST_TIMEOUT)
+              self._mr_url = None
+              self._mr_url_fetched = False
+
+          # ---- low-level ----
+
+          def _retry(self, endpoint, data=None, method="GET"):
+              return _api_request_with_retry(self.api_base, self.token, self.auth_header,
+                                             self.config, endpoint, data, method)
+
+          def _read_with_pacing(self, endpoint):
+              """Read with proactive pacing, mirroring the GitHub Action's readWithPacing.
+
+              Reads are cheaper than writes but still consume the primary rate limit
+              and can trip the secondary limit when issued in a tight loop (a large MR
+              pages through list_notes/list_discussions/get_mr_diffs repeatedly). After
+              a successful read, sleep ``read_success_delay`` — or
+              ``read_low_remaining_spacing`` (a longer spacing) when the response's
+              ``RateLimit-Remaining`` is at/below ``rate_limit_threshold``. Retry on
+              rate-limit/transient errors is handled by the underlying ``_retry``.
+              """
+              resp = self._retry(endpoint, method="GET")
+              if not resp.get("success"):
+                  return resp
+              remaining = resp.get("rate_limit_remaining")
+              threshold = self.config.get("rate_limit_threshold", 0)
+              if threshold > 0 and remaining is not None and remaining <= threshold:
+                  _sleep(self.config.get("read_low_remaining_spacing", 5.0))
+              else:
+                  _sleep(self.config.get("read_success_delay", 0.5))
+              return resp
+
+          def mr_url(self):
+              """Best-effort MR web URL (cached). None when unavailable."""
+              if self._mr_url_fetched:
+                  return self._mr_url
+              self._mr_url_fetched = True
+              resp = self._retry("", method="GET")
+              if resp.get("success") and isinstance(resp.get("data"), dict):
+                  self._mr_url = resp["data"].get("web_url")
+              return self._mr_url
+
+          # ---- notes ----
+
+          def post_note(self, body, marker=None):
+              """POST a summary note, reconciling maybe-landed failures when tagged.
+
+              Without ``marker`` this is a plain retried POST. With ``marker`` the
+              retry loop mirrors :meth:`post_discussion`: after a failure that may
+              have reached the server, list notes and treat a note carrying
+              ``marker`` as success instead of retrying into a duplicate.
+              """
+              if marker is None:
+                  return self._note_result(
+                      self._retry("/notes", data={"body": body}, method="POST"))
+              max_retries = self.config["max_retries"]
+              last = None
+              for attempt in range(max_retries + 1):
+                  last = _api_request_once(self.api_base, self.token, self.auth_header,
+                                           "/notes", data={"body": body}, method="POST",
+                                           timeout=self.timeout)
+                  if last["success"]:
+                      return self._note_result(last)
+                  retryable = last["is_rate_limit_exhausted"] or last["is_transient"]
+                  if not (retryable and attempt < max_retries):
+                      break
+                  delay = _compute_retry_delay(last, attempt, self.config)
+                  if delay is not None:
+                      _sleep(delay)
+                  if _maybe_reached_server(last):
+                      notes = self.list_notes()
+                      if notes is None:
+                          # Cannot tell whether the note landed; stop rather than
+                          # retry into a duplicate.
+                          break
+                      found = find_summary_note(notes, tag=marker)
+                      if found is not None:
+                          log("Summary note already created; treating as success.")
+                          return {"success": True, "reconciled": True,
+                                  "rate_limit_remaining": last.get("rate_limit_remaining"),
+                                  "is_rate_limit_exhausted": False,
+                                  "url": found.get("web_url"), "id": found.get("id")}
+              return self._note_result(last)
+
+          @staticmethod
+          def _note_result(resp):
+              data = resp.get("data") if isinstance(resp.get("data"), dict) else None
+              return {"success": resp["success"],
+                      "rate_limit_remaining": resp["rate_limit_remaining"],
+                      "is_rate_limit_exhausted": resp["is_rate_limit_exhausted"],
+                      "url": data.get("web_url") if data else None,
+                      "id": data.get("id") if data else None}
+
+          def update_note(self, note_id, body):
+              resp = self._retry("/notes/%s" % note_id, data={"body": body}, method="PUT")
+              url = None
+              if resp.get("success") and isinstance(resp.get("data"), dict):
+                  url = resp["data"].get("web_url")
+              return {"success": resp["success"], "url": url,
+                      "http_status": resp.get("http_status"),
+                      "error_body": resp.get("error_body"),
+                      "rate_limit_remaining": resp.get("rate_limit_remaining")}
+
+          def list_notes(self):
+              """Return all MR notes, or None when the read failed."""
+              all_notes = []
+              page = 1
+              while page <= self.MAX_PAGES:
+                  resp = self._read_with_pacing("/notes?per_page=100&page=%d" % page)
+                  if not resp.get("success"):
+                      log("[notes] failed to list MR notes (page %d, %s)."
+                          % (page, _describe_failure(resp)))
+                      return None
+                  data = resp.get("data") or []
+                  all_notes.extend(data)
+                  if len(data) < 100:
+                      break
+                  page += 1
+              return all_notes
+
+          def list_discussions(self):
+              """Return all MR discussions, or None when the read failed."""
+              all_disc = []
+              page = 1
+              while page <= self.MAX_PAGES:
+                  resp = self._read_with_pacing("/discussions?per_page=100&page=%d" % page)
+                  if not resp.get("success"):
+                      log("[discussions] failed to list MR discussions (page %d, %s)."
+                          % (page, _describe_failure(resp)))
+                      return None
+                  data = resp.get("data") or []
+                  all_disc.extend(data)
+                  if len(data) < 100:
+                      break
+                  page += 1
+              return all_disc
+
+          # ---- discussions (idempotent) ----
+
+          def _is_comment_posted(self, comment_id):
+              """True/False when the read succeeds; None when the read API failed."""
+              discussions = self.list_discussions()
+              if discussions is None:
+                  return None
+              needle = "<!-- %s -->" % comment_id
+              for d in discussions:
+                  for note in (d.get("notes") or []):
+                      if needle in (note.get("body") or ""):
+                          return True
+              return False
+
+          def post_discussion(self, discussion, comment_id=None):
+              """POST a discussion with idempotent reconciliation on ambiguous failures."""
+              max_retries = self.config["max_retries"]
+              last = None
+              for attempt in range(max_retries + 1):
+                  last = _api_request_once(self.api_base, self.token, self.auth_header,
+                                           "/discussions", data=discussion, method="POST",
+                                           timeout=self.timeout)
+                  if last["success"]:
+                      return self._success_result(last)
+                  retryable = last["is_rate_limit_exhausted"] or last["is_transient"]
+                  will_retry = retryable and attempt < max_retries
+                  if not will_retry:
+                      break
+                  delay = _compute_retry_delay(last, attempt, self.config)
+                  if delay is not None:
+                      _sleep(delay)
+                  # Reconcile before retrying only when the request may have landed.
+                  if _maybe_reached_server(last) and comment_id:
+                      posted = self._is_comment_posted(comment_id)
+                      if posted is True:
+                          log("Comment %s already posted; treating as success." % comment_id)
+                          return self._success_result(last, reconciled=True)
+                      if posted is None:
+                          # Read API unavailable — cannot tell. Skip retry to avoid a
+                          # duplicate; surface as a failure with an explicit reason.
+                          return self._failed_result(last, "idempotency check unavailable (read API failed)")
+                      # False → genuinely absent; continue to the retry.
+              return self._failed_result(last)
+
+          @staticmethod
+          def _success_result(resp, reconciled=False):
+              return {"success": True, "reconciled": reconciled,
+                      "rate_limit_remaining": resp.get("rate_limit_remaining"),
+                      "is_rate_limit_exhausted": False}
+
+          @staticmethod
+          def _failed_result(resp, reason=None):
+              message = resp.get("error_body") or "POST /discussions failed"
+              if reason:
+                  message = "%s [%s]" % (message, reason)
+              return {"success": False, "reconciled": False,
+                      "rate_limit_remaining": resp.get("rate_limit_remaining"),
+                      "is_rate_limit_exhausted": resp.get("is_rate_limit_exhausted"),
+                      "http_status": resp.get("http_status"),
+                      "error_body": resp.get("error_body"),
+                      "failed_reason": message}
+
+          # ---- diff inventory (400 line-resolution fallback) ----
+
+          def get_mr_diffs(self):
+              """Build a diff inventory from ``GET /merge_requests/:iid/diffs``."""
+              known = set()
+              files = {}
+              positions = {}
+              complete = True
+              per_page = 100
+              max_pages = 30
+              page = 1
+              while page <= max_pages:
+                  resp = self._read_with_pacing("/diffs?per_page=%d&page=%d" % (per_page, page))
+                  if not resp.get("success"):
+                      complete = False
+                      break
+                  data = resp.get("data") or []
+                  for entry in data:
+                      new_path = entry.get("new_path") or entry.get("old_path")
+                      if not new_path:
+                          continue
+                      known.add(new_path)
+                      patch = entry.get("diff")
+                      if patch:
+                          ranges, ok = parse_diff_hunk_inventory(patch)
+                          if ok:
+                              files[new_path] = ranges
+                          positions[new_path] = build_new_line_positions(patch)
+                  if len(data) < per_page:
+                      break
+                  page += 1
+              if page > max_pages:
+                  complete = False
+                  log("[400-fallback] MR changed-file list exceeded %d files; inventory incomplete." % (max_pages * per_page))
+              if not known:
+                  complete = False
+                  log("[400-fallback] MR diff list came back empty; treating inventory as incomplete.")
+              return {"files": files, "known": known, "positions": positions,
+                      "complete": complete}
+
+
+      def make_poster(api_base, token, auth_header, config):
+          """Return a :class:`GitLabPoster` bound to the given MR endpoint."""
+          return GitLabPoster(api_base, token, auth_header, config)
+
+
+      class DryRunPoster:
+          """A Poster that prints instead of touching the network."""
+
+          def _print(self, kind, discussion):
+              if "position" in discussion:
+                  pos = discussion["position"]
+                  location = "%s:%s" % (pos.get("new_path", ""), pos.get("new_line", ""))
+              else:
+                  location = "general"
+              print("--- dry-run %s [%s] ---\n%s\n" % (kind, location, discussion.get("body", "")))
+
+          def post_note(self, body, marker=None):
+              self._print("note", {"body": body})
+              return {"success": True, "rate_limit_remaining": None,
+                      "is_rate_limit_exhausted": False, "url": None, "id": None}
+
+          def update_note(self, note_id, body):
+              print("--- dry-run update_note[%s] ---\n%s\n" % (note_id, body))
+              return {"success": True, "url": None, "http_status": None,
+                      "error_body": None, "rate_limit_remaining": None}
+
+          def list_notes(self):
+              return []
+
+          def list_discussions(self):
+              return []
+
+          def post_discussion(self, discussion, comment_id=None):
+              self._print("discussion", discussion)
+              return {"success": True, "reconciled": False, "rate_limit_remaining": None,
+                      "is_rate_limit_exhausted": False}
+
+          def get_mr_diffs(self):
+              return {"files": {}, "known": set(), "positions": {}, "complete": False}
+
+          def mr_url(self):
+              return None
+
+
+      def make_dry_run_poster():
+          """Return a :class:`DryRunPoster`."""
+          return DryRunPoster()
+
+
+      # --------------------------------------------------------------------------- #
+      # Summary note helpers (sticky vs new)
+      # --------------------------------------------------------------------------- #
+
+
+      def _truncate_error(body, limit=300):
+          """Collapse whitespace and cap length so log lines stay readable."""
+          if not body:
+              return ""
+          s = str(body).replace("\r", " ").replace("\n", " ")
+          return s if len(s) <= limit else s[:limit] + "..."
+
+
+      def _describe_failure(resp):
+          """Render a failed transport result as ``HTTP <status>: <detail>``.
+
+          ``http_status`` is None for network errors, so those are labelled
+          explicitly rather than logged as ``HTTP None``.
+          """
+          resp = resp or {}
+          status = resp.get("http_status")
+          status_text = "HTTP %s" % status if status is not None else "no response"
+          detail = _truncate_error(resp.get("error_body"))
+          return "%s: %s" % (status_text, detail) if detail else status_text
+
+
+      def find_summary_note(notes, tag=None):
+          """Return the newest note carrying the summary marker (or per-run tag).
+
+          ``tag`` selects the matching needle: when provided, match this run's
+          per-run ``SUMMARY_TAG`` (used by non-sticky mode so the anchor and finalize
+          phases reuse the same note within a run); otherwise match the cross-run
+          :data:`SUMMARY_MARKER` (sticky mode). Iterates newest-first so non-sticky
+          per-run matching picks the note just created in the anchor phase, not a
+          stale one from a prior run that happens to carry the same marker.
+          """
+          if not notes:
+              return None
+          needle = tag or SUMMARY_MARKER
+          for note in reversed(notes):
+              body = note.get("body") or ""
+              if needle in body:
+                  return note
+          return None
+
+
+      def upsert_summary(poster, body, sticky, tag=None):
+          """Find-or-create/update a summary note.
+
+          Sticky matches the cross-run :data:`SUMMARY_MARKER`; non-sticky matches
+          this run's ``tag`` (per-run), so retries within a run update the note in
+          place rather than creating duplicates. Returns ``(written, url)``:
+          ``written`` is True only when the note was created or updated, so a caller
+          can tell a published summary from one that was skipped (the read API is
+          unavailable and a write would risk duplicating) or rejected; ``url`` is
+          best-effort and may be None even when ``written``.
+          """
+          notes = poster.list_notes()
+          if notes is None:
+              log("[summary] cannot list notes for %s upsert; skipping to avoid duplicate."
+                  % ("sticky" if sticky else "non-sticky"))
+              return False, None
+          needle = SUMMARY_MARKER if sticky else tag
+          existing = find_summary_note(notes, tag=needle) if needle else None
+          if existing is not None:
+              resp = poster.update_note(existing.get("id"), body)
+              written = bool((resp or {}).get("success"))
+              if not written:
+                  log("[summary] failed to update note %s (HTTP %s): %s; stale content may remain."
+                      % (existing.get("id"), (resp or {}).get("http_status"),
+                         _truncate_error((resp or {}).get("error_body"))))
+              return written, (resp or {}).get("url") or existing.get("web_url")
+          resp = poster.post_note(body, marker=needle)
+          return bool((resp or {}).get("success")), (resp or {}).get("url")
+
+
+      def ensure_summary_anchor(poster, body, sticky, tag=None):
+          """Phase 1: find-or-create the summary note before posting discussions.
+
+          Runs in both sticky and non-sticky modes so the pre-review body ("⏳
+          Posting review comments…") is visible while inline comments post. Sticky
+          reuses the cross-run summary note; non-sticky reuses this run's note (so
+          :func:`finalize_summary` updates it instead of creating a duplicate).
+          Returns the note id (existing or newly created), or None when the read API
+          is unavailable so the caller defers to :func:`finalize_summary`.
+          """
+          notes = poster.list_notes()
+          if notes is None:
+              log("[summary] cannot check for existing summary before review; skipping anchor.")
+              return None
+          needle = SUMMARY_MARKER if sticky else tag
+          existing = find_summary_note(notes, tag=needle) if needle else None
+          if existing is not None:
+              return existing.get("id")
+          resp = poster.post_note(body, marker=needle)
+          return (resp or {}).get("id")
+
+
+      def finalize_summary(poster, body, sticky, anchor_id, tag=None):
+          """Phase 2: write the final summary body to the anchored note (or upsert).
+
+          Returns ``(written, url)``, like :func:`upsert_summary`.
+          """
+          if anchor_id is not None:
+              resp = poster.update_note(anchor_id, body)
+              if (resp or {}).get("success"):
+                  return True, (resp or {}).get("url")
+              log("[summary] failed to update anchored note %s (HTTP %s): %s; falling back to upsert."
+                  % (anchor_id, (resp or {}).get("http_status"),
+                     _truncate_error((resp or {}).get("error_body"))))
+          return upsert_summary(poster, body, sticky, tag=tag)
+
+
+      # --------------------------------------------------------------------------- #
+      # Transport-agnostic publishing
+      # --------------------------------------------------------------------------- #
+
+
+      def publish(result, diff_refs, poster, config, sleep=_sleep):
+          """Post the review result via the injectable ``poster`` object.
+
+          Returns a stats dict with mutually-exclusive counts::
+
+              {total, inline, summary, routed, skipped, failed, summary_url,
+               summary_written}
+
+          ``summary_written`` is False when the final summary note could not be
+          created or updated, i.e. the review did not reach the merge request intact.
+          """
+          comments = result.get("comments") or []
+          warnings = result.get("warnings") or []
+          sticky = config.get("sticky_summary", True)
+          incremental = config.get("incremental", False)
+          overlap_threshold = config.get("incremental_overlap_threshold", DEFAULT_OVERLAP_THRESHOLD)
+          policy = build_policy(config.get("route_severity_below", ""),
+                                config.get("route_categories", ""))
+          success_delay = config["success_delay"]
+          failure_delay = config["failure_delay"]
+          rate_limit_threshold = config["rate_limit_threshold"]
+          stats = {"total": len(comments), "inline": 0, "summary": 0,
+                   "routed": 0, "skipped": 0, "failed": 0, "summary_url": None,
+                   "summary_written": False}
+
+          # No comments: LGTM summary (sticky-aware).
+          if not comments:
+              message = single_line(result.get("message") or "No comments generated. Looks good to me.")
+              body = wrap_summary_body("✅ **OpenCodeReview**: %s" % message,
+                                       config.get("run_tag", "0-0"))
+              stats["summary_written"], stats["summary_url"] = upsert_summary(
+                  poster, body, sticky, tag=summary_tag_for(config.get("run_tag", "0-0")))
+              if not stats["summary_url"]:
+                  stats["summary_url"] = poster.mr_url()
+              return stats
+
+          # Partition: inline / no-line / routed.
+          inline_items = []
+          no_line = []
+          routed = []
+          for comment in comments:
+              path = comment.get("path", "")
+              # Inline posting needs a valid end_line (it becomes the GitLab position's
+              # new_line). A start_line-only comment cannot be positioned and must land
+              # in the summary (no_line), not be misclassified as a posting failure.
+              # _num() tolerates non-numeric strings instead of raising TypeError.
+              has_line = _num(comment.get("end_line")) is not None
+              if not has_line or not path:
+                  no_line.append({"comment": comment, "reason": NO_LINE_REASON})
+                  continue
+              route = route_comment(comment, policy)
+              if route["routed"]:
+                  routed.append({"comment": comment, "reason": route["reason"]})
+                  continue
+              cid = new_comment_id(config.get("run_tag", "0-0"))
+              inline_items.append({"comment": comment, "body": format_comment(comment, cid),
+                                   "id": cid})
+
+          stats["summary"] = len(no_line)
+          stats["routed"] = len(routed)
+
+          # Deterministic order so reruns reproduce the same post sequence.
+          inline_items = sort_to_send(inline_items)
+
+          # Incremental filtering: drop comments overlapping prior bot discussions.
+          if incremental and inline_items:
+              history = load_incremental_history(poster)
+              if history is not None:
+                  kept = []
+                  for it in inline_items:
+                      span = comment_span(it["comment"])
+                      if span and overlaps_history(it["comment"], span, history, overlap_threshold):
+                          stats["skipped"] += 1
+                          continue
+                      kept.append(it)
+                  if stats["skipped"]:
+                      log("[incremental] skipped %d overlapping comment(s); %d to post."
+                          % (stats["skipped"], len(kept)))
+                  inline_items = kept
+
+          # Summary anchor (pre-review body) — created before discussions so it pins
+          # above them on the first run. Runs in both sticky and non-sticky modes: the
+          # pre-review body ("⏳ Posting review comments…") is visible while inline
+          # comments post. The per-run SUMMARY_TAG lets non-sticky mode reuse this
+          # same note at finalize instead of creating a duplicate.
+          run_tag = config.get("run_tag", "0-0")
+          anchor_id = None
+          anchor_body = wrap_summary_body(
+              build_pre_review_summary_body(stats["total"], no_line, routed, warnings),
+              run_tag,
+          )
+          anchor_id = ensure_summary_anchor(poster, anchor_body, sticky,
+                                            tag=summary_tag_for(run_tag))
+
+          # Post inline discussions.
+          diff_cache = {"diff": None, "fetched": False}
+          failed_comments = []
+          for it in inline_items:
+              comment = it["comment"]
+              path = comment.get("path", "")
+              # comment_span() normalizes (and validates) start_line/end_line; using
+              # the raw fields here could emit a string or the wrong end of a
+              # reversed range as the GitLab position's new_line.
+              span = comment_span(comment)
+              if not path or span is None:
+                  failed_comments.append({"comment": comment, "reason": NO_LINE_REASON})
+                  continue
+              end_line = span["end"]
+              if not diff_refs:
+                  failed_comments.append({"comment": comment, "reason": DIFF_REFS_UNAVAILABLE_REASON})
+                  continue
+              discussion = {
+                  "body": it["body"],
+                  "position": {
+                      "position_type": "text",
+                      "new_path": path,
+                      "old_path": path,
+                      "new_line": end_line,
+                      "base_sha": diff_refs["base_sha"],
+                      "start_sha": diff_refs["start_sha"],
+                      "head_sha": diff_refs["head_sha"],
+                  },
+              }
+              if span is not None and span["multiline"]:
+                  # Resolve the range from the real MR diff: a boundary's line_code
+                  # needs the true old-file line unless the line is a pure addition.
+                  # If the diff is unavailable or a boundary cannot be resolved, we
+                  # omit line_range and let GitLab anchor the single end_line rather
+                  # than reject a bogus code.
+                  diff = get_diff_inventory(poster, diff_cache)
+                  line_range = build_line_range(diff, path, span)
+                  if line_range is not None:
+                      discussion["position"]["line_range"] = line_range
+              resp = poster.post_discussion(discussion, comment_id=it["id"])
+              if resp.get("success"):
+                  stats["inline"] += 1
+                  remaining = resp.get("rate_limit_remaining")
+                  if rate_limit_threshold > 0 and remaining is not None and remaining <= rate_limit_threshold:
+                      pace = success_delay * 2
+                      log("Rate limit quota low (%s remaining), increasing pacing delay to %.1fs" % (remaining, pace))
+                      sleep(pace)
+                  else:
+                      sleep(success_delay)
+              else:
+                  reason = single_line(resp.get("failed_reason") or "failed to post inline")
+                  status = resp.get("http_status")
+                  if status == 400 and is_line_resolution_failure(resp.get("error_body") or ""):
+                      diff = get_diff_inventory(poster, diff_cache)
+                      classification = classify_comment_against_diff(comment, diff)
+                      if classification == "invalid":
+                          reason = "out of diff (line could not be resolved)"
+                      else:
+                          reason = "line resolution failure (%s)" % classification
+                  failed_comments.append({"comment": comment, "reason": reason})
+                  is_rl = resp.get("is_rate_limit_exhausted", False)
+                  sleep(success_delay if is_rl else failure_delay)
+
+          log("Successfully posted %d/%d inline comments." % (stats["inline"], len(comments)))
+          stats["failed"] = len(failed_comments)
+
+          # Finalize the summary with the complete body.
+          summary_body = build_summary_body(
+              stats["total"], stats["inline"], stats["summary"],
+              stats["skipped"], stats["routed"], stats["failed"], warnings,
+          )
+          summary_body += format_summary_comments(no_line)
+          summary_body += format_summary_comments(routed)
+          summary_body += format_summary_comments(failed_comments)
+          if not inline_items and stats["skipped"] > 0:
+              summary_body += "\n\n---\n\nℹ️ All inline comments overlapped with existing reviews; nothing new was posted."
+          summary_body += format_warnings(warnings)
+          run_tag = config.get("run_tag", "0-0")
+          full_body = wrap_summary_body(summary_body, run_tag)
+          stats["summary_written"], stats["summary_url"] = finalize_summary(
+              poster, full_body, sticky, anchor_id, tag=summary_tag_for(run_tag))
+          if not stats["summary_url"]:
+              stats["summary_url"] = poster.mr_url()
+          return stats
+
+
+      def load_incremental_history(poster):
+          """Return a list of ``{path, span}`` for prior bot discussions.
+
+          None when the read API failed (caller then disables incremental filtering
+          rather than risk re-posting nothing or everything).
+          """
+          discussions = poster.list_discussions()
+          if discussions is None:
+              log("[incremental] could not list discussions; disabling incremental filter for this run.")
+              return None
+          history = []
+          for d in discussions:
+              notes = d.get("notes") or []
+              if not any(_BOT_MARKER in (n.get("body") or "") for n in notes):
+                  continue
+              for n in notes:
+                  span = position_span(n.get("position"))
+                  if span:
+                      path = (n.get("position") or {}).get("new_path")
+                      history.append({"path": path, "span": span})
+          return history
+
+
+      def get_diff_inventory(poster, cache):
+          """Cached diff inventory for the 400 line-resolution fallback."""
+          if cache.get("fetched"):
+              return cache.get("diff")
+          cache["fetched"] = True
+          cache["diff"] = poster.get_mr_diffs()
+          return cache["diff"]
+
+
+      def new_comment_id(run_tag):
+          """Random per-comment id embedded as an HTML comment for idempotency."""
+          return "ocr-%s-%s" % (run_tag, secrets.token_hex(8))
+
+
+      def run_tag_from_env(env):
+          return "%s-%s" % (env.get("CI_PIPELINE_ID") or "0", env.get("CI_JOB_ID") or "0")
+
+
+      # --------------------------------------------------------------------------- #
+      # Config / stats / gating
+      # --------------------------------------------------------------------------- #
+
+
+      def _parse_bool(value, default=False):
+          if value is None:
+              return default
+          return str(value).strip().lower() in ("1", "true", "yes", "on")
+
+
+      # Zero-filled stats written on every early-exit / error path so the dotenv
+      # artifact is always present for downstream jobs (see .gitlab-ci.yml
+      # `reports: dotenv`).
+      ZERO_STATS = {"total": 0, "inline": 0, "summary": 0,
+                    "routed": 0, "skipped": 0, "failed": 0, "summary_url": None}
+
+
+      def _int_env(env, name, default):
+          """Read an integer CI variable, falling back to ``default`` when malformed.
+
+          A bad value (e.g. ``OCR_SUCCESS_DELAY=2s``) must not abort the run before
+          stats are written; log it and continue with the default.
+          """
+          raw = env.get(name)
+          if raw is None or str(raw).strip() == "":
+              return default
+          try:
+              return int(str(raw).strip())
+          except (TypeError, ValueError):
+              log("warning: ignoring invalid %s=%r; using default %s" % (name, raw, default))
+              return default
+
+
+      def build_config(env):
+          """Build the config dict from environment variables (with defaults)."""
+          request_timeout = _int_env(env, "OCR_REQUEST_TIMEOUT", int(DEFAULT_REQUEST_TIMEOUT * 1000)) / 1000
+          if request_timeout <= 0:
+              log("warning: ignoring non-positive OCR_REQUEST_TIMEOUT; using default %gs"
+                  % DEFAULT_REQUEST_TIMEOUT)
+              request_timeout = DEFAULT_REQUEST_TIMEOUT
+          return {
+              # Pacing (used by publish).
+              "success_delay": _int_env(env, "OCR_SUCCESS_DELAY", 2000) / 1000,
+              "failure_delay": _int_env(env, "OCR_FAILURE_DELAY", 1000) / 1000,
+              "rate_limit_threshold": _int_env(env, "OCR_RATE_LIMIT_THRESHOLD", 10),
+              # Read-API pacing (cheaper than writes but still consumes the primary
+              # rate limit; mirrors the GitHub Action's readWithPacing so a large MR
+              # does not hammer list_notes/list_discussions/get_mr_diffs).
+              "read_success_delay": _int_env(env, "OCR_READ_SUCCESS_DELAY", 500) / 1000,
+              "read_low_remaining_spacing": _int_env(env, "OCR_READ_LOW_REMAINING_SPACING", 5000) / 1000,
+              # Retry (used by make_poster / fetch_diff_refs).
+              "retry_base_delay": _int_env(env, "OCR_RETRY_BASE_DELAY", 2000) / 1000,
+              "max_retries": _int_env(env, "OCR_MAX_RETRIES", 3),
+              "max_retry_delay": _int_env(env, "OCR_MAX_RETRY_DELAY", 60000) / 1000,
+              "transient_base_delay": 2.0,
+              # Socket timeout of each GitLab API request, in seconds (OCR_REQUEST_TIMEOUT is in ms).
+              "request_timeout": request_timeout,
+              # Publication policy + summary + incremental.
+              "sticky_summary": _parse_bool(env.get("OCR_STICKY_SUMMARY", "true"), default=True),
+              "incremental": _parse_bool(env.get("OCR_INCREMENTAL", "false"), default=False),
+              "incremental_overlap_threshold": resolve_threshold(env.get("OCR_INCREMENTAL_OVERLAP_THRESHOLD", "0.6")),
+              "route_severity_below": env.get("OCR_ROUTE_SEVERITY_BELOW", ""),
+              "route_categories": env.get("OCR_ROUTE_CATEGORIES", ""),
+              # Job gating.
+              "fail_on_severity": env.get("OCR_FAIL_ON_SEVERITY", ""),
+              # Per-run identity for idempotency tags.
+              "run_tag": run_tag_from_env(env),
+          }
+
+
+      def write_stats_file(path, stats):
+          """Write a dotenv file of posting stats for downstream CI jobs."""
+          lines = []
+          for key in ("total", "inline", "summary", "routed", "skipped", "failed"):
+              lines.append("OCR_COMMENTS_%s=%d" % (key.upper(), stats.get(key, 0)))
+          lines.append("OCR_SUMMARY_URL=%s" % (stats.get("summary_url") or ""))
+          parent = os.path.dirname(path)
+          if parent:
+              try:
+                  os.makedirs(parent, exist_ok=True)
+              except OSError:
+                  pass  # open() below will surface a real failure if the dir is unusable
+          try:
+              with open(path, "w", encoding="utf-8") as f:
+                  f.write("\n".join(lines) + "\n")
+          except OSError as e:
+              log("warning: could not write stats file %s: %s" % (path, e))
+
+
+      def check_fail_on_severity(comments, threshold):
+          """True when any comment's severity is at-or-above ``threshold``."""
+          if not threshold:
+              return False
+          t = str(threshold).strip().lower()
+          if t not in SEVERITY_RANK:
+              return False
+          rank = SEVERITY_RANK[t]
+          for c in comments:
+              sev = str(c.get("severity") or "").strip().lower()
+              if sev in SEVERITY_RANK and SEVERITY_RANK[sev] >= rank:
+                  return True
+          return False
+
+
+      # --------------------------------------------------------------------------- #
+      # CLI
+      # --------------------------------------------------------------------------- #
+
+
+      def load_review_result(path):
+          """Read the JSON produced by ``ocr review --format json``."""
+          with open(path, encoding="utf-8") as f:
+              return json.loads(f.read())
+
+
+      def parse_args(argv):
+          p = argparse.ArgumentParser(
+              description="Post `ocr review --format json` output onto a GitLab merge request."
+          )
+          p.add_argument("input", nargs="?", default=".ocr/ocr-result.json",
+                         help="review result JSON path (default: .ocr/ocr-result.json)")
+          p.add_argument("--stderr-log", default=".ocr/ocr-stderr.log",
+                         help="OCR stderr log path, read on parse failure (default: .ocr/ocr-stderr.log)")
+          p.add_argument("--stats-file", default=".ocr/ocr-stats.env",
+                         help="dotenv output path for posting stats (default: .ocr/ocr-stats.env)")
+          p.add_argument("--dry-run", action="store_true",
+                         help="print discussions/notes instead of posting them")
+          return p.parse_args(argv)
+
+
+      def build_failure_body(message, stderr_content):
+          """Summary body for a review that produced no usable result.
+
+          ``message`` is OCR's own one-line explanation (possibly empty) and
+          ``stderr_content`` its stderr, which usually names the actual cause (for
+          example a wrong LLM URL or token).
+          """
+          detail = single_line(message).strip() or "no review result was produced."
+          body = "⚠️ **OpenCodeReview** encountered an error: %s" % detail
+          if stderr_content:
+              body += "\n\n" + fenced_block(escape_quick_actions(stderr_content))
+          return body
+
+
+      def report_review_failure(args, config, poster, message):
+          """Publish an error note for a review that produced no usable result.
+
+          OCR can exit non-zero and still print a valid JSON result whose status is
+          "failed" (every file review failed, e.g. a wrong LLM URL or token), or crash
+          and print nothing. Either way the MR summary becomes an error note carrying
+          OCR's message and stderr, and the job fails. Returns the process exit code.
+          """
+          write_stats_file(args.stats_file, ZERO_STATS)
+          stderr_content = ""
+          try:
+              with open(args.stderr_log, "r", encoding="utf-8", errors="replace") as f:
+                  stderr_content = f.read().strip()
+          except OSError:
+              pass  # nothing captured: the note then carries only OCR's message
+          run_tag = config.get("run_tag", "0-0")
+          body = wrap_summary_body(build_failure_body(message, stderr_content), run_tag)
+          written, _ = upsert_summary(poster, body, config.get("sticky_summary", True),
+                                      tag=summary_tag_for(run_tag))
+          if args.dry_run:
+              return 0
+          if not written:
+              log("The error note could not be posted to the merge request.")
+          log("Failing job: OCR produced no usable review result.")
+          return 1
+
+
+      def main(argv=None):
+          args = parse_args(sys.argv[1:] if argv is None else argv)
+          env = os.environ
+
+          # Resolve CI environment.
+          gitlab_url = env.get("CI_SERVER_URL", "https://gitlab.com")
+          project_id = env.get("CI_PROJECT_ID", "")
+          mr_iid = env.get("CI_MERGE_REQUEST_IID", "")
+          api_token = env.get("GITLAB_API_TOKEN") or env.get("CI_JOB_TOKEN", "")
+
+          if not args.dry_run:
+              missing = [name for name, value in (
+                  ("CI_PROJECT_ID", project_id),
+                  ("CI_MERGE_REQUEST_IID", mr_iid),
+              ) if not value]
+              if missing:
+                  log("error: missing required %s (set via CI environment)" % ", ".join(missing))
+                  write_stats_file(args.stats_file, ZERO_STATS)
+                  return 1
+              if not api_token:
+                  log("ERROR: No API token available (GITLAB_API_TOKEN or CI_JOB_TOKEN). Cannot post comments.")
+                  write_stats_file(args.stats_file, ZERO_STATS)
+                  return 1
+
+          api_base = "%s/api/v4/projects/%s/merge_requests/%s" % (gitlab_url, project_id, mr_iid)
+
+          # Determine auth header: PRIVATE-TOKEN for personal/project tokens,
+          # JOB-TOKEN for CI_JOB_TOKEN.
+          auth_header = "JOB-TOKEN" if not env.get("GITLAB_API_TOKEN") else "PRIVATE-TOKEN"
+
+          config = build_config(env)
+          if args.dry_run:
+              poster = make_dry_run_poster()
+          else:
+              poster = make_poster(api_base, api_token, auth_header, config)
+
+          # Read OCR result.
+          try:
+              result = load_review_result(args.input)
+              if not isinstance(result, dict):
+                  raise ValueError("expected a JSON object, got %s" % type(result).__name__)
+          except (OSError, ValueError) as e:
+              log("Failed to read OCR output: %s" % e)
+              return report_review_failure(args, config, poster, "")
+
+          # OCR prints "comments": null when it failed or found nothing, and .get()'s
+          # default only covers a missing key, so default with `or`.
+          comments = result.get("comments") or []
+          status = str(result.get("status") or "").strip().lower()
+          if status in FAILED_STATUSES and not comments:
+              log("OCR reported status %r: %s" % (status, result.get("message") or "(no message)"))
+              return report_review_failure(args, config, poster, result.get("message"))
+
+          if args.dry_run:
+              # Synthesize a sentinel so the inline path is exercised (still no network).
+              diff_refs = {"base_sha": "(dry)", "start_sha": "(dry)", "head_sha": "(dry)"}
+          else:
+              diff_refs = fetch_diff_refs(api_base, api_token, auth_header, config,
+                                          _extract_expected_shas(result))
+              if not diff_refs:
+                  log("Warning: Could not fetch MR versions. Inline comments will use fallback.")
+
+          stats = publish(result, diff_refs, poster, config, sleep=_sleep)
+          write_stats_file(args.stats_file, stats)
+
+          exit_code = 0
+          if not stats.get("summary_written"):
+              log("Failing job: the review could not be published to the merge request "
+                  "(see the errors above).")
+              exit_code = 1
+          if not args.dry_run and check_fail_on_severity(comments, config.get("fail_on_severity", "")):
+              log("Failing job: review contains severity at or above '%s'." % config["fail_on_severity"])
+              exit_code = 1
+          return exit_code
+
+
+      if __name__ == "__main__":
+          sys.exit(main())
+      OCR_ASSET_EOF
+      cat > "${OCR_COMPONENT_DIR}/rules/common.md" <<'OCR_ASSET_EOF'
+      # Tapsell review conventions
+
+      ## Review scope and priorities
+      - Review only what this diff introduces or makes newly reachable; do not report pre-existing problems unless the change depends on them.
+      - Attention order: (1) correctness - does the code accomplish its stated purpose, including edge cases?; (2) safety - security, performance, data integrity; (3) tests for new behavior; (4) inline documentation of non-obvious "why"; (5) conventions.
+      - Do not report formatting that the project linter/CI already enforces, and do not report personal style preferences as findings.
+      - Never invent line numbers or context outside the diff. If a finding depends on code you cannot see, ask with `question:` instead of asserting a defect.
+
+      ## Comment format - Conventional Comments (mandatory)
+      Every comment MUST be a conventional comment. The first line MUST have exactly this shape, on one line, with a lowercase label and no backticks, bold, or extra prefix:
+      <label> (<severity>, <category>): <subject>
+      Then one blank line, then the discussion. The label alone determines whether the comment blocks the merge.
+
+      - <label> is exactly one of:
+        - issue - blocking. The code does not accomplish its stated purpose; a correctness, security, or data-integrity concern; or a convention violation the author must fix before merge.
+        - suggestion - non-blocking. A concrete alternative or a convention the author can fix later.
+        - question - non-blocking. Something is unclear and needs clarification.
+        - thought - non-blocking. A passing idea, not an action item.
+      - <severity> is exactly one of `critical`, `high`, `medium`, `low`, and MUST be consistent with the label: issue -> `critical` or `high`; suggestion, question, thought -> `medium` or `low`.
+      - <category> is exactly one of: `bug`, `security`, `performance`, `maintainability`, `test`, `style`, `documentation`, `other`.
+      - <subject> is a short imperative summary on one line, with no trailing period.
+
+      Example first line: issue (high, bug): Reject empty zone IDs before the lookup
+
+      After the blank line, explain why it matters and the concrete failure scenario (inputs/state -> wrong output or crash). Never post a bare "this is wrong".
+      Do not repeat the severity or category outside the first line.
+      Address the code, not the author; assume good intent. If something looks wrong but may hinge on context you do not have, phrase it as a question rather than asserting it as a defect.
+      Report one comment per root cause at the most representative location; do not duplicate the same finding across files.
+      If a suggestion or question uncovers a critical flaw, re-label it as issue - the label is the only thing that blocks.
+      OCR_ASSET_EOF
+      cat > "${OCR_COMPONENT_DIR}/rules/gradle.md" <<'OCR_ASSET_EOF'
+      # Tapsell Gradle Kotlin DSL review rules
+
+      ## Review scope and priorities
+      - Review only what this diff introduces or makes newly reachable; do not report pre-existing problems unless the change depends on them.
+      - Attention order: (1) correctness - does the code accomplish its stated purpose, including edge cases?; (2) safety - security, performance, data integrity; (3) tests for new behavior; (4) inline documentation of non-obvious "why"; (5) conventions.
+      - Do not report formatting that the project linter/CI already enforces, and do not report personal style preferences as findings.
+      - Never invent line numbers or context outside the diff. If a finding depends on code you cannot see, ask with `question:` instead of asserting a defect.
+
+      ## Comment format - Conventional Comments (mandatory)
+      Every comment MUST be a conventional comment. The first line MUST have exactly this shape, on one line, with a lowercase label and no backticks, bold, or extra prefix:
+      <label> (<severity>, <category>): <subject>
+      Then one blank line, then the discussion. The label alone determines whether the comment blocks the merge.
+
+      - <label> is exactly one of:
+        - issue - blocking. The code does not accomplish its stated purpose; a correctness, security, or data-integrity concern; or a convention violation the author must fix before merge.
+        - suggestion - non-blocking. A concrete alternative or a convention the author can fix later.
+        - question - non-blocking. Something is unclear and needs clarification.
+        - thought - non-blocking. A passing idea, not an action item.
+      - <severity> is exactly one of `critical`, `high`, `medium`, `low`, and MUST be consistent with the label: issue -> `critical` or `high`; suggestion, question, thought -> `medium` or `low`.
+      - <category> is exactly one of: `bug`, `security`, `performance`, `maintainability`, `test`, `style`, `documentation`, `other`.
+      - <subject> is a short imperative summary on one line, with no trailing period.
+
+      Example first line: issue (high, bug): Reject empty zone IDs before the lookup
+
+      After the blank line, explain why it matters and the concrete failure scenario (inputs/state -> wrong output or crash). Never post a bare "this is wrong".
+      Do not repeat the severity or category outside the first line.
+      Address the code, not the author; assume good intent. If something looks wrong but may hinge on context you do not have, phrase it as a question rather than asserting it as a defect.
+      Report one comment per root cause at the most representative location; do not duplicate the same finding across files.
+      If a suggestion or question uncovers a critical flaw, re-label it as issue - the label is the only thing that blocks.
+
+      ## Build-script checks
+      These files are build logic, not application code: the Kotlin application-code checklist MUST NOT be applied here.
+      - Dependency coordinates and versions MUST resolve and stay consistent with the version catalog (`gradle/libs.versions.toml`); flag duplicated or drifting declarations - the catalog is the single source of truth, and module declarations must consume it through `libs.*` accessors.
+      - When reviewing `gradle/libs.versions.toml`, verify each version is declared once, aliases follow the existing `libs.*` naming, and no module file hardcodes a version that bypasses the catalog.
+      - No hardcoded credentials or secrets - sensitive values come from CI/CD variables or untracked `gradle.properties`.
+      - Plugin, compiler, and lint configuration changes MUST NOT silently weaken strictness (warnings-as-errors, lint rules, explicit opt-ins) without justification.
+      - Build-logic changes must not unintentionally affect unrelated modules, break the configuration cache, or add machine-specific paths.
+      OCR_ASSET_EOF
+      cat > "${OCR_COMPONENT_DIR}/rules/kotlin.md" <<'OCR_ASSET_EOF'
+      # Tapsell Kotlin review rules
+
+      ## Review scope and priorities
+      - Review only what this diff introduces or makes newly reachable; do not report pre-existing problems unless the change depends on them.
+      - Attention order: (1) correctness - does the code accomplish its stated purpose, including edge cases?; (2) safety - security, performance, data integrity; (3) tests for new behavior; (4) inline documentation of non-obvious "why"; (5) conventions.
+      - Do not report formatting that the project linter/CI already enforces, and do not report personal style preferences as findings.
+      - Never invent line numbers or context outside the diff. If a finding depends on code you cannot see, ask with `question:` instead of asserting a defect.
+
+      ## Comment format - Conventional Comments (mandatory)
+      Every comment MUST be a conventional comment. The first line MUST have exactly this shape, on one line, with a lowercase label and no backticks, bold, or extra prefix:
+      <label> (<severity>, <category>): <subject>
+      Then one blank line, then the discussion. The label alone determines whether the comment blocks the merge.
+
+      - <label> is exactly one of:
+        - issue - blocking. The code does not accomplish its stated purpose; a correctness, security, or data-integrity concern; or a convention violation the author must fix before merge.
+        - suggestion - non-blocking. A concrete alternative or a convention the author can fix later.
+        - question - non-blocking. Something is unclear and needs clarification.
+        - thought - non-blocking. A passing idea, not an action item.
+      - <severity> is exactly one of `critical`, `high`, `medium`, `low`, and MUST be consistent with the label: issue -> `critical` or `high`; suggestion, question, thought -> `medium` or `low`.
+      - <category> is exactly one of: `bug`, `security`, `performance`, `maintainability`, `test`, `style`, `documentation`, `other`.
+      - <subject> is a short imperative summary on one line, with no trailing period.
+
+      Example first line: issue (high, bug): Reject empty zone IDs before the lookup
+
+      After the blank line, explain why it matters and the concrete failure scenario (inputs/state -> wrong output or crash). Never post a bare "this is wrong".
+      Do not repeat the severity or category outside the first line.
+      Address the code, not the author; assume good intent. If something looks wrong but may hinge on context you do not have, phrase it as a question rather than asserting it as a defect.
+      Report one comment per root cause at the most representative location; do not duplicate the same finding across files.
+      If a suggestion or question uncovers a critical flaw, re-label it as issue - the label is the only thing that blocks.
+
+      ## Scope of application
+      - Apply this checklist to production Kotlin under `src/main`. For changes under `src/test`, review test correctness and clarity instead: production-only MUSTs (public immutability, domain purity, DTO/domain separation, no mutable top-level state) do not apply to test fixtures, and `!!` is permitted in tests.
+
+      ## Core Kotlin
+      - MUST NOT use `!!` in main code; prefer `?.`, `?:`, `takeIf`/`takeUnless`.
+      - Scope functions only when they clarify data flow: `let` for nullable transforms, `apply` for object init, `run`/`with` for non-null `this` semantics, `also` for transparent side effects only - no business logic inside `also`.
+      - PREFER single-expression function syntax for one-expression functions.
+      - Domain logic MUST be pure: same inputs -> same outputs, dependencies passed explicitly, no hidden state (time, random, globals, env vars), no mutation of inputs or captured state.
+      - Side effects MUST be isolated at application boundaries - no I/O, repositories, or loggers inside domain logic; app-layer logging/metrics must not alter business outcomes or control flow.
+      - Use effect verbs (`load`, `save`, `publish`) for side-effecting functions and domain verbs (`calculate`, `validate`, `to...`) for pure logic.
+      - Extensions MUST stay pure and domain-meaningful - no side effects hidden inside them.
+      - PREFER `tailrec` for natural recursion; flag non-tail recursion that risks stack overflow.
+
+      ## State and domain modeling
+      - Data class properties MUST be `val`; MUST NOT expose `MutableList`/`MutableMap` in public APIs (use backing-property/backing-field patterns instead).
+      - `val` for all public properties on any class, not just data classes.
+      - No mutable top-level or `object` properties; shared mutable state must use thread-safe primitives (`AtomicLong`, `StateFlow`).
+      - PREFER `copy()` over mutation. AVOID `lateinit` - constructor injection preferred, `lazy` as fallback; framework-required `lateinit` is acceptable.
+      - Local mutation MAY be used when it does not escape the function scope and preserves referential transparency.
+      - Data classes are value objects: no side effects (I/O, DB calls) inside them.
+      - Model domain states with sealed types / enums / value classes, not primitives; choose the narrowest fitting type deliberately (sealed interface vs sealed class vs enum are not interchangeable). No `Pair`/`Triple` in domain signatures.
+      - AVOID operator overloading unless the meaning is clear and consistent with common usage.
+      - DTOs and domain models MUST be separated with explicit mapping; no transport/persistence concerns leaking into domain models.
+      - Cross-service IDs, money types, and shared enums MUST NOT be redefined locally: use the shared `domain-types` module when the service depends on it, otherwise define each concept once as a dedicated value class.
+
+      ## Error handling and boundaries
+      - Use `T?` for single-failure-mode absence; `Either<SealedError, T>` for named business failures (sealed left types - never raw strings or `Throwable`s); `EitherNel` for accumulated validation.
+      - PREFER the `either { }` DSL with `.bind()` over nested `flatMap` chains.
+      - PREFER `Either.catch { }` at I/O boundaries; map exceptions to typed errors immediately - raw `Throwable`s MUST NOT leak past the infrastructure layer.
+      - Map typed failures to protocol-appropriate responses at application boundaries (controllers, consumers).
+      - `throw` only for unrecoverable states, programming errors, or framework-required exception flow - exceptions are not business-logic control flow.
+      - `Either` results MUST NOT be discarded.
+      - Entry points MUST have a global last-resort exception handler: log the full stack, return a generic response, never expose internal details.
+      - NEVER swallow or translate coroutine `CancellationException`.
+
+      ## Concurrency and resource management
+      - Structured concurrency only - no `GlobalScope`; fire-and-forget from the application-level `ioBackgroundScope` bean (injected as a `CoroutineScope`), concurrent work inside `coroutineScope { }`.
+      - Suspend, don't block - `delay()` not `Thread.sleep()`; blocking calls wrapped in `withContext(dispatchers.io)`.
+      - Dispatcher by work type: request-path I/O on `CoroutineDispatchers.io`, CPU-bound work (JSON parsing, scoring, pricing, filtering, ranking) on `CoroutineDispatchers.cpu` (e.g. `withContext(dispatchers.cpu)`), background fire-and-forget via the injected `ioBackgroundScope`.
+      - Independent I/O MUST run in parallel via `async`/`awaitAll`, not sequential awaits.
+      - Coroutine exceptions MUST be handled (launch handlers, try/catch around `await()`); timeout-wrap I/O and return a sensible default.
+
+      ## Performance and collections
+      - No performance-driven complexity without evidence (profiling, benchmarks, telemetry).
+      - Collection pipelines use standard operators (`map`, `filter`, `associateBy`, ...) with no external accumulators mutated inside them; pipeline lambdas small and side-effect free.
+      - `Sequence` only when laziness/short-circuiting is needed - never by default.
+      - Be allocation-aware in hot paths (boxing, lambda capturing, intermediate collections, string building), but optimize only when measured.
+      - CPU-vs-memory tradeoffs must be deliberate and evidence-based.
+      - `parMap` MAY be used for independent items only when parallelism measurably helps - never a default.
+
+      ## Precedence over the built-in Kotlin rules
+      These project rules supersede the built-in Kotlin checks where they conflict; report only the project rule. In particular, do NOT report: use of eager collection operators instead of `Sequence` (Sequence only when laziness/short-circuiting is needed), missing `const val`, missing `inline`, missing `@JvmStatic`/`@JvmOverloads`, or other micro-optimizations - performance complexity requires evidence (profiling, benchmarks, telemetry).
+      OCR_ASSET_EOF
+      # <<< END GENERATED ASSETS <<<
