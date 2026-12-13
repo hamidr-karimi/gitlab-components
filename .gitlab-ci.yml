@@ -22,13 +22,13 @@ check-readme:
   image: busybox
   script: ls README.md || (echo "Please add a README.md file" && exit 1)
 
-# The template embeds the files in open-code-review/assets/ (see
-# open-code-review/scripts/sync-assets.py). Fails when the embedded copy is
-# stale or an asset is broken.
+# The review job fetches the files in open-code-review/assets/ from this
+# repository's GitHub copy when it runs (see templates/open-code-review.yml).
+# Fails when an asset is broken.
 check-assets:
   stage: test
   image: python:3.11-alpine
-  script: python3 open-code-review/scripts/sync-assets.py --check
+  script: python3 open-code-review/scripts/check-assets.py
 
 create-release:
   stage: release

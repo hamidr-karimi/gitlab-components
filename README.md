@@ -18,8 +18,12 @@ include:
 The review job runs on merge request events, is started by hand and never
 blocks the pipeline. The pipeline must define the stage the input points at (`review` by default).
 
-the component embeds its own `post_review.py` and review rules, so a consumer repository only adds the
-`include:` above and the variables below.
+The job fetches its own `post_review.py` and review rules from this
+repository's GitHub copy when it runs, so a consumer repository only adds the
+`include:` above and the variables below. The runner needs outbound HTTPS access
+to `github.com`. The assets come from the `main` branch there, not from the
+component tag a consumer pins, so every review runs the latest
+`open-code-review/assets/`.
 
 ## Inputs
 
@@ -135,23 +139,29 @@ jobs via the dotenv report):
 
 ## How the component is built
 
-A CI/CD component is only its template file. `post_review.py` and the review
-rules are therefore written to `$OCR_COMPONENT_DIR` by the job itself, from
-heredocs embedded at the bottom of `templates/open-code-review.yml`.
+A CI/CD component is only its template file, so `post_review.py` and the review
+rules are not part of it. The first step of the review job fetches this
+repository's GitHub copy (the `OCR_ASSETS_REPO` and `OCR_ASSETS_REF` variables
+in the template: the `main` branch of
+`https://github.com/hamidr-karimi/gitlab-components`) into `$OCR_COMPONENT_DIR`
+and runs them from its `open-code-review/assets/` directory. The job log prints
+the commit it fetched.
 
-- Edit the files in `open-code-review/assets/` — never the generated region in
-  the template.
-- `python3 open-code-review/scripts/sync-assets.py` rewrites the embedded
-  region.
-- `python3 open-code-review/scripts/sync-assets.py --check` verifies the region
-  is current and the assets are valid (also runs as the `check-assets` CI job).
+- The template is served by GitLab at the tag a consumer pins; the assets are
+  served by GitHub's `main`. Push every change to `open-code-review/assets/` to
+  GitHub too: the `main` branch on GitHub is what the next review in every
+  consumer runs, and a commit that only exists on `git.tapsell.ir` is never
+  fetched.
+- `python3 open-code-review/scripts/check-assets.py` verifies the assets are
+  valid: `post_review.py` parses, `ocr-rules.json` is valid JSON and every rule
+  file it references exists (also runs as the `check-assets` CI job).
 
 ## Repository CI
 
 - Runs on the default branch, MRs, and tags.
 - `check-description` requires a project description (Settings → General).
 - `check-readme` requires this file.
-- `check-assets` fails when the template is stale or an asset is broken.
+- `check-assets` fails when an asset is broken.
 - `create-release` publishes a release on numeric tags (e.g. `1.0.0`).
 
 ## Contribute

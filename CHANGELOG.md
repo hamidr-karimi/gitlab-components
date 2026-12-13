@@ -37,8 +37,11 @@ pin the component by that tag (`open-code-review@<tag>`).
 - Job outputs: raw `ocr review` JSON, stderr log, and an `ocr-stats.env`
   dotenv report with `OCR_COMMENTS_*` counts and `OCR_SUMMARY_URL`.
 - Fork MR support via the `CI_COMMIT_SHA` diff target.
-- `sync-assets.py`, which embeds `open-code-review/assets/` into the component
-  template and verifies the embed with `--check`.
+- The review job fetches `post_review.py` and the review rules from
+  `open-code-review/assets/` in the `main` branch of the repository's GitHub
+  copy when it runs, instead of embedding them in the template.
+- `check-assets.py`, which verifies that `post_review.py` parses, that
+  `ocr-rules.json` is valid, and that every rule file it references exists.
 - Repository CI: `check-description`, `check-readme`, and `check-assets` jobs,
   plus `create-release` on numeric tags.
 
